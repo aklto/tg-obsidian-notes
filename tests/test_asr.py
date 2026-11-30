@@ -1,0 +1,198 @@
+import subprocess
+import tempfile
+from pathlib import Path
+
+import pytest
+
+from tgobsidian.asr import AsrError, OpenAiAsr, Transcript
+
+
+class FakeTranscriptions:
+    def __init__(self, outcomes: list[object]):
+        self.outcomes = outcomes
+        self.calls: list[dict[str, object]] = []
+
+    def create(self, **kwargs: object) -> object:
+        self.calls.append(kwargs)
+        outcome = self.outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+
+class FakeAudio:
+    def __init__(self, transcriptions: FakeTranscriptions):
+        self.transcriptions = transcriptions
+
+
+class FakeClient:
+    def __init__(self, outcomes: list[object]):
+        self.transcriptions = FakeTranscriptions(outcomes)
+        self.audio = FakeAudio(self.transcriptions)
+
+
+class Resp:
+    def __init__(self, text: str):
+        self.text = text
+
+
+def make_tone(path: Path, seconds: float) -> Path:
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            f"sine=frequency=440:duration={seconds}",
+            "-ar",
+            "16000",
+            "-ac",
+            "1",
+            str(path),
+        ],
+        check=True,
+    )
+    return path
+
+
+def test_transcribe_returns_text_and_engine(tmp_path: Path):
+    wav = make_tone(tmp_path / "a.wav", 2)
+    client = FakeClient([Resp("Привет, это тест.")])
+    asr = OpenAiAsr("key", client=client)
+    out = asr.transcribe(wav)
+    assert isinstance(out, Transcript)
+    assert out.text == "Привет, это тест."
+    assert out.engine == "gpt-transcribe"
+
+
+def test_transcribe_passes_model_and_language_hint(tmp_path: Path):
+    wav = make_tone(tmp_path / "a.wav", 2)
+    client = FakeClient([Resp("x")])
+    OpenAiAsr("key", client=client).transcribe(wav, lang_hint="ru")
+    call = client.transcriptions.calls[0]
+    assert call["model"] == "gpt-transcribe"
+    assert call["language"] == "ru"
+
+
+def test_transcribe_omits_language_when_no_hint(tmp_path: Path):
+    wav = make_tone(tmp_path / "a.wav", 2)
+    client = FakeClient([Resp("x")])
+    OpenAiAsr("key", client=client).transcribe(wav)
+    assert "language" not in client.transcriptions.calls[0]
+
+
+def test_long_audio_is_chunked_and_joined(tmp_path: Path):
+    wav = make_tone(tmp_path / "a.wav", 25)
+    client = FakeClient([Resp("Первая."), Resp("Вторая."), Resp("Третья.")])
+    asr = OpenAiAsr("key", client=client, chunk_s=10)
+    out = asr.transcribe(wav)
+    assert len(client.transcriptions.calls) >= 3
+    assert out.text.startswith("Первая.")
+    assert "Вторая." in out.text
+
+
+def test_api_error_becomes_asrerror(tmp_path: Path):
+    wav = make_tone(tmp_path / "a.wav", 2)
+    client = FakeClient([RuntimeError("429 rate limit")])
+    with pytest.raises(AsrError, match="429"):
+        OpenAiAsr("key", client=client).transcribe(wav)
+
+
+def test_missing_file_raises(tmp_path: Path):
+    client = FakeClient([Resp("x")])
+    with pytest.raises(AsrError):
+        OpenAiAsr("key", client=client).transcribe(tmp_path / "nope.wav")
+
+
+def test_empty_response_raises(tmp_path: Path):
+    wav = make_tone(tmp_path / "a.wav", 2)
+    client = FakeClient([Resp("   ")])
+    with pytest.raises(AsrError, match="пуст"):
+        OpenAiAsr("key", client=client).transcribe(wav)
+
+
+def test_audio_error_becomes_asrerror(tmp_path: Path):
+    bad = tmp_path / "bad.wav"
+    bad.write_bytes(b"not audio at all")
+    client = FakeClient([Resp("x")])
+    with pytest.raises(AsrError):
+        OpenAiAsr("key", client=client).transcribe(bad)
+    assert client.transcriptions.calls == []
+
+
+def test_short_audio_source_is_never_deleted(tmp_path: Path):
+    wav = make_tone(tmp_path / "a.wav", 2)
+    OpenAiAsr("key", client=FakeClient([Resp("x")])).transcribe(wav)
+    assert wav.exists()
+
+
+def test_source_survives_api_failure(tmp_path: Path):
+    wav = make_tone(tmp_path / "a.wav", 2)
+    with pytest.raises(AsrError):
+        OpenAiAsr("key", client=FakeClient([RuntimeError("boom")])).transcribe(wav)
+    assert wav.exists()
+
+
+def test_chunk_directory_is_removed_and_source_kept(tmp_path: Path, monkeypatch):
+    wav = make_tone(tmp_path / "a.wav", 25)
+    seen: list[Path] = []
+    real = tempfile.TemporaryDirectory
+
+    def spy(*args, **kwargs):
+        d = real(*args, **kwargs)
+        seen.append(Path(d.name))
+        return d
+
+    monkeypatch.setattr(tempfile, "TemporaryDirectory", spy)
+    client = FakeClient([Resp("a"), Resp("b"), Resp("c")])
+    OpenAiAsr("key", client=client, chunk_s=10).transcribe(wav)
+    assert seen
+    assert all(not d.exists() for d in seen)
+    assert wav.exists()
+
+
+def test_chunks_are_sent_in_order(tmp_path: Path):
+    wav = make_tone(tmp_path / "a.wav", 25)
+    client = FakeClient([Resp("one"), Resp("two"), Resp("three")])
+    out = OpenAiAsr("key", client=client, chunk_s=10).transcribe(wav)
+    assert out.text == "one two three"
+
+
+def test_file_handle_is_closed_when_provider_raises(tmp_path: Path):
+    wav = make_tone(tmp_path / "a.wav", 2)
+    client = FakeClient([RuntimeError("boom")])
+    with pytest.raises(AsrError):
+        OpenAiAsr("key", client=client).transcribe(wav)
+    assert client.transcriptions.calls[0]["file"].closed
+
+
+def test_response_without_text_is_empty_error(tmp_path: Path):
+    wav = make_tone(tmp_path / "a.wav", 2)
+    with pytest.raises(AsrError, match="пуст"):
+        OpenAiAsr("key", client=FakeClient([object()])).transcribe(wav)
+
+
+def test_language_reported_in_transcript(tmp_path: Path):
+    wav = make_tone(tmp_path / "a.wav", 2)
+    out = OpenAiAsr("key", client=FakeClient([Resp("x")])).transcribe(wav, lang_hint="ru")
+    assert out.lang == "ru"
+    out = OpenAiAsr("key", client=FakeClient([Resp("x")])).transcribe(wav)
+    assert out.lang == "auto"
+
+
+def test_custom_model_is_used_and_reported(tmp_path: Path):
+    wav = make_tone(tmp_path / "a.wav", 2)
+    client = FakeClient([Resp("x")])
+    out = OpenAiAsr("key", model="other-model", client=client).transcribe(wav)
+    assert client.transcriptions.calls[0]["model"] == "other-model"
+    assert out.engine == "other-model"
+
+
+def test_real_client_gets_explicit_timeout_and_bounded_retries():
+    asr = OpenAiAsr("test-key", timeout_s=7.0, max_retries=1)
+    assert asr._client.timeout == 7.0  # type: ignore[attr-defined]
+    assert asr._client.max_retries == 1  # type: ignore[attr-defined]

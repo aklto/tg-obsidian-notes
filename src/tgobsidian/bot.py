@@ -21,11 +21,15 @@ import asyncio
 import contextlib
 import logging
 import re
+import tempfile
 from collections.abc import Callable, Iterable
+from pathlib import Path
 
 from aiogram import Bot, Dispatcher, F
+from aiogram.exceptions import TelegramAPIError
 from aiogram.types import Message as TgMessage
 
+from .audio import AudioError
 from .config import Config
 from .pipeline import Pipeline, Result
 from .store import State
@@ -34,10 +38,23 @@ log = logging.getLogger(__name__)
 
 RESUME_INTERVAL_S = 60
 
-# Фаза 2 добавляет голосовые: эту строку нужно менять вместе с обработчиком.
+# Строку нужно менять вместе со списком обработчиков: она перечисляет, что бот принимает.
 UNSUPPORTED_REPLY = (
-    "Этот тип сообщения пока не поддержан: принимаю только текст. Заметка не создана."
+    "Этот тип сообщения пока не поддержан: принимаю текст и голосовые. Заметка не создана."
 )
+
+TRUNCATED_REPLY = (
+    "Файл дошёл не целиком или повреждён: длина записи не совпадает с заявленной. "
+    "Заметка не создана, отправь голосовое ещё раз."
+)
+TOO_BIG_REPLY = "Файл слишком большой: бот не может его скачать. Заметка не создана."
+DOWNLOAD_FAILED_REPLY = (
+    "Не удалось скачать файл из Telegram. Заметка не создана, отправь ещё раз."
+)
+
+# Лимит скачивания файла ботом в Bot API, по документации Telegram; значение не
+# проверялось на практике. Превышение всё равно даёт понятный ответ, а не traceback.
+MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024
 
 INTERNAL_ERROR_REPLY = "Внутренняя ошибка: заметка может быть не сохранена, отправь ещё раз"
 
@@ -81,6 +98,8 @@ def _compose(result: Result, uri: str | None, secrets: Iterable[str]) -> str:
         )
     if result.state is State.COMMITTED:
         lines = [f"Заметка сохранена: {result.note_rel}"]
+        if result.asr_failed:
+            lines.append("Расшифровка не удалась: аудио сохранено в заметке.")
         if result.links:
             lines.append("Связи: " + ", ".join(f"[[{x}]]" for x in result.links))
         if uri:
@@ -132,6 +151,69 @@ def build_dispatcher(cfg: Config, pipeline: Pipeline) -> Dispatcher:
         reply = reply_text(result, uri, secrets)
         try:
             await message.answer(reply)
+        except Exception:
+            log.exception("не удалось отправить ответ")
+
+    @dp.message(F.voice | F.audio)
+    async def on_voice(message: TgMessage) -> None:
+        if not is_allowed(cfg, message.chat.id):
+            log.warning("отклонён чат %s", message.chat.id)
+            return
+        media = message.voice or message.audio
+        bot_obj = message.bot
+        if media is None or bot_obj is None:
+            return
+        if media.file_size is not None and media.file_size > MAX_DOWNLOAD_BYTES:
+            await message.answer(TOO_BIG_REPLY)
+            return
+
+        name = getattr(media, "file_name", None) or ""
+        suffix = Path(name).suffix
+        if not suffix[1:].isalnum():
+            suffix = ""
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                local = Path(tmp) / f"voice_{message.message_id}{suffix or '.ogg'}"
+                try:
+                    remote = (await bot_obj.get_file(media.file_id)).file_path
+                    if remote is not None:
+                        await bot_obj.download_file(remote, destination=local)
+                except TelegramAPIError:
+                    log.exception("не удалось скачать голосовое")
+                    remote = None
+                if remote is None:
+                    await message.answer(DOWNLOAD_FAILED_REPLY)
+                    return
+                # Оборванная загрузка выглядит как короткое целое аудио: контейнер
+                # сообщает усечённую длину, и слой подготовки аудио её не поймает.
+                # Заявленная Telegram длительность — единственный источник правды.
+                declared = media.duration
+                try:
+                    if declared and not pipeline.duration_matches(local, float(declared)):
+                        log.warning("длина файла не совпадает с заявленной %s с", declared)
+                        await message.answer(TRUNCATED_REPLY)
+                        return
+                except AudioError:
+                    log.exception("загруженный файл не читается")
+                    await message.answer(TRUNCATED_REPLY)
+                    return
+                pipeline.submit_voice(message.chat.id, message.message_id, local)
+            result = pipeline.drive(message.chat.id, message.message_id)
+        except Exception:
+            log.exception("ошибка при обработке голосового")
+            try:
+                await message.answer(INTERNAL_ERROR_REPLY)
+            except Exception:
+                log.exception("не удалось отправить ответ об ошибке")
+            return
+        uri: str | None = None
+        if result.note_rel:
+            try:
+                uri = pipeline.obsidian_uri(result.note_rel)
+            except Exception:
+                log.exception("не удалось собрать ссылку obsidian://, отвечаю без неё")
+        try:
+            await message.answer(reply_text(result, uri, secrets))
         except Exception:
             log.exception("не удалось отправить ответ")
 

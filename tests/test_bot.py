@@ -12,7 +12,10 @@ from aiogram import Dispatcher
 from tgobsidian import bot
 from tgobsidian.__main__ import _RedactingFormatter
 from tgobsidian.bot import (
+    DOWNLOAD_FAILED_REPLY,
     INTERNAL_ERROR_REPLY,
+    TOO_BIG_REPLY,
+    TRUNCATED_REPLY,
     UNSUPPORTED_REPLY,
     build_dispatcher,
     is_allowed,
@@ -87,9 +90,11 @@ def test_reply_without_links_omits_links_section() -> None:
     assert "Связи" not in text
 
 
-def test_unsupported_reply_is_explicit_and_does_not_claim_voice() -> None:
-    assert "не поддерж" in UNSUPPORTED_REPLY.lower()
-    assert "голос" not in UNSUPPORTED_REPLY.lower()
+def test_unsupported_reply_is_explicit_and_names_text_and_voice() -> None:
+    lowered = UNSUPPORTED_REPLY.lower()
+    assert "не поддерж" in lowered
+    assert "текст" in lowered
+    assert "голос" in lowered
 
 
 def _handlers(dp: Dispatcher) -> list[Any]:
@@ -113,10 +118,10 @@ def _fake_pipeline() -> MagicMock:
     return pipe
 
 
-def test_build_dispatcher_registers_text_and_fallback_handlers() -> None:
+def test_build_dispatcher_registers_text_voice_and_fallback_handlers() -> None:
     dp = build_dispatcher(CFG, _fake_pipeline())
     assert isinstance(dp, Dispatcher)
-    assert len(_handlers(dp)) == 2
+    assert len(_handlers(dp)) == 3
 
 
 async def test_text_from_unknown_chat_is_ignored_and_logged(
@@ -134,7 +139,7 @@ async def test_text_from_unknown_chat_is_ignored_and_logged(
 
 
 async def test_unsupported_from_unknown_chat_gets_no_reply() -> None:
-    on_other = _handlers(build_dispatcher(CFG, _fake_pipeline()))[1]
+    on_other = _handlers(build_dispatcher(CFG, _fake_pipeline()))[2]
     msg = _fake_message(999, None)
     await on_other(msg)
     msg.answer.assert_not_awaited()
@@ -142,7 +147,7 @@ async def test_unsupported_from_unknown_chat_gets_no_reply() -> None:
 
 async def test_unsupported_from_allowed_chat_gets_explicit_reply() -> None:
     pipe = _fake_pipeline()
-    on_other = _handlers(build_dispatcher(CFG, pipe))[1]
+    on_other = _handlers(build_dispatcher(CFG, pipe))[2]
     msg = _fake_message(1, None)
     await on_other(msg)
     msg.answer.assert_awaited_once_with(UNSUPPORTED_REPLY)
@@ -331,3 +336,155 @@ def test_reply_text_masks_secrets_in_path_and_links_by_itself() -> None:
     )
     assert CFG.tg_token not in text
     assert "sk-live-key" not in text
+
+
+def test_unsupported_reply_has_no_stale_text_only_claim() -> None:
+    assert "только текст" not in UNSUPPORTED_REPLY.lower()
+
+
+def _voice_message(
+    chat_id: int = 1,
+    *,
+    duration: int | None = 5,
+    file_size: int | None = 1000,
+    audio: bool = False,
+    file_name: str | None = None,
+) -> Any:
+    media = SimpleNamespace(
+        file_id="fid", duration=duration, file_size=file_size, file_name=file_name
+    )
+    downloaded: list[Path] = []
+
+    async def download_file(path: str, destination: Path) -> None:
+        destination.write_bytes(b"ogg")
+        downloaded.append(destination)
+
+    bot_obj = SimpleNamespace(
+        get_file=AsyncMock(return_value=SimpleNamespace(file_path="voice/x.oga")),
+        download_file=AsyncMock(side_effect=download_file),
+    )
+    return SimpleNamespace(
+        chat=SimpleNamespace(id=chat_id),
+        message_id=9,
+        voice=None if audio else media,
+        audio=media if audio else None,
+        bot=bot_obj,
+        answer=AsyncMock(),
+        downloaded=downloaded,
+    )
+
+
+def _voice_pipeline(*, matches: bool = True) -> MagicMock:
+    pipe = _fake_pipeline()
+    pipe.duration_matches.return_value = matches
+    pipe.drive.return_value = Result(note_rel="Inbox/v.md", state=State.COMMITTED)
+    return pipe
+
+
+async def test_voice_from_unknown_chat_is_ignored() -> None:
+    pipe = _voice_pipeline()
+    on_voice = _handlers(build_dispatcher(CFG, pipe))[1]
+    msg = _voice_message(999)
+    await on_voice(msg)
+    msg.bot.get_file.assert_not_awaited()
+    pipe.submit_voice.assert_not_called()
+    msg.answer.assert_not_awaited()
+
+
+async def test_voice_is_downloaded_submitted_driven_and_answered() -> None:
+    pipe = _voice_pipeline()
+    on_voice = _handlers(build_dispatcher(CFG, pipe))[1]
+    msg = _voice_message(duration=5)
+    await on_voice(msg)
+    pipe.duration_matches.assert_called_once()
+    assert pipe.duration_matches.call_args.args[1] == 5.0
+    pipe.submit_voice.assert_called_once()
+    assert pipe.submit_voice.call_args.args[:2] == (1, 9)
+    pipe.drive.assert_called_once_with(1, 9)
+    assert "Inbox/v.md" in msg.answer.await_args.args[0]
+
+
+async def test_truncated_voice_is_refused_and_creates_nothing() -> None:
+    pipe = _voice_pipeline(matches=False)
+    on_voice = _handlers(build_dispatcher(CFG, pipe))[1]
+    msg = _voice_message()
+    await on_voice(msg)
+    pipe.submit_voice.assert_not_called()
+    pipe.drive.assert_not_called()
+    msg.answer.assert_awaited_once_with(TRUNCATED_REPLY)
+
+
+async def test_voice_without_declared_duration_skips_the_check_and_is_processed() -> None:
+    pipe = _voice_pipeline()
+    on_voice = _handlers(build_dispatcher(CFG, pipe))[1]
+    msg = _voice_message(duration=None, audio=True)
+    await on_voice(msg)
+    pipe.drive.assert_called_once()
+    pipe.duration_matches.assert_not_called()
+
+
+async def test_unreadable_downloaded_file_gets_truncated_reply_and_no_note() -> None:
+    from tgobsidian.audio import AudioError
+
+    pipe = _voice_pipeline()
+    pipe.duration_matches.side_effect = AudioError("битый файл")
+    on_voice = _handlers(build_dispatcher(CFG, pipe))[1]
+    msg = _voice_message()
+    await on_voice(msg)
+    pipe.submit_voice.assert_not_called()
+    msg.answer.assert_awaited_once_with(TRUNCATED_REPLY)
+
+
+async def test_oversized_voice_gets_clear_reply_without_download() -> None:
+    pipe = _voice_pipeline()
+    on_voice = _handlers(build_dispatcher(CFG, pipe))[1]
+    msg = _voice_message(file_size=bot.MAX_DOWNLOAD_BYTES + 1)
+    await on_voice(msg)
+    msg.bot.get_file.assert_not_awaited()
+    pipe.submit_voice.assert_not_called()
+    msg.answer.assert_awaited_once_with(TOO_BIG_REPLY)
+
+
+async def test_download_failure_gets_clear_reply_not_traceback() -> None:
+    from aiogram.exceptions import TelegramAPIError
+
+    pipe = _voice_pipeline()
+    on_voice = _handlers(build_dispatcher(CFG, pipe))[1]
+    msg = _voice_message()
+    msg.bot.get_file.side_effect = TelegramAPIError(
+        method=MagicMock(), message="file is too big"
+    )
+    await on_voice(msg)
+    pipe.submit_voice.assert_not_called()
+    msg.answer.assert_awaited_once_with(DOWNLOAD_FAILED_REPLY)
+
+
+async def test_voice_pipeline_exception_gets_internal_error_reply() -> None:
+    pipe = _voice_pipeline()
+    pipe.submit_voice.side_effect = RuntimeError("boom")
+    on_voice = _handlers(build_dispatcher(CFG, pipe))[1]
+    msg = _voice_message()
+    await on_voice(msg)
+    msg.answer.assert_awaited_once_with(INTERNAL_ERROR_REPLY)
+
+
+async def test_audio_file_keeps_its_extension_for_the_pipeline() -> None:
+    pipe = _voice_pipeline()
+    on_voice = _handlers(build_dispatcher(CFG, pipe))[1]
+    msg = _voice_message(audio=True, file_name="memo.mp3")
+    await on_voice(msg)
+    assert pipe.submit_voice.call_args.args[2].suffix == ".mp3"
+
+
+def test_reply_on_asr_failure_says_audio_saved_and_transcription_deferred() -> None:
+    text = reply_text(
+        Result(note_rel="Inbox/v.md", state=State.COMMITTED, asr_failed=True), None
+    )
+    assert "Inbox/v.md" in text
+    assert "аудио" in text.lower()
+    assert "расшифров" in text.lower()
+
+
+def test_reply_without_asr_failure_does_not_mention_transcription() -> None:
+    text = reply_text(Result(note_rel="Inbox/v.md", state=State.COMMITTED), None)
+    assert "расшифров" not in text.lower()

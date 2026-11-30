@@ -5,8 +5,12 @@
     RECEIVED -> TRANSCRIBED -> ENRICHED -> NOTED -> COMMITTED
                                               \\-> FAILED
 
-В этой фазе сообщение из RECEIVED сразу переходит в NOTED: распознавание и обогащение
-появятся позже и встанут в промежуток, не меняя остального.
+Текстовое сообщение из RECEIVED сразу переходит в NOTED. Голосовое сначала
+распознаётся: результат (или пустая строка при сбое) фиксируется в TRANSCRIBED до
+записи файла, поэтому повторный ``drive`` не платит за распознавание второй раз.
+Сбой распознавания не теряет сообщение: заметка создаётся с ``asr_failed: true`` и
+встроенным аудио. Аудио копируется в vault в момент приёма, раньше всего остального.
+Обогащение появится позже и встанет в промежуток, не меняя остального.
 
 Каждый переход записывается в Store до начала следующего шага, поэтому процесс,
 убитый в любой точке, на старте берёт ``Store.pending()`` и продолжает с последнего
@@ -42,11 +46,15 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
+import shutil
+import tempfile
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote
 
+from .asr import Asr, AsrError
+from .audio import AudioError, convert_to_wav16k, probe_duration
 from .config import Config
 from .index import VaultIndex
 from .notes import (
@@ -64,6 +72,16 @@ log = logging.getLogger(__name__)
 _LINKS_SECTION = re.compile(r"\n## Связанное\n((?:- \[\[.+?\]\]\n?)+)\Z")
 _LINK_LINE = re.compile(r"^- \[\[(.+?)\]\]$", re.MULTILINE)
 
+_AUDIO_SUFFIXES = frozenset({".ogg", ".oga", ".opus", ".mp3", ".m4a", ".wav", ".flac", ".aac"})
+_DEFAULT_SUFFIX = ".ogg"
+# Язык подсказывается движку и записывается в заметку одним значением: Transcript.lang
+# при подсказке повторяет её, а без подсказки равен "auto", что во frontmatter не годится.
+_NOTE_LANG = "ru"
+# Контейнер округляет длительность до секунды-двух, а запись длиннее теряет и по
+# проценту; допуск растёт с длиной, но остаётся малой долей записи.
+_DURATION_TOLERANCE_MIN_S = 2.0
+_DURATION_TOLERANCE_FRACTION = 0.02
+
 
 @dataclass(frozen=True)
 class Result:
@@ -72,6 +90,11 @@ class Result:
     links: tuple[str, ...] = ()
     error: str | None = None
     halted: bool = False
+    asr_failed: bool = False
+
+
+def _asr_failed(msg: Message) -> bool:
+    return bool(msg.audio_path) and not msg.transcript
 
 
 class Pipeline:
@@ -81,7 +104,7 @@ class Pipeline:
         store: Store,
         index: VaultIndex,
         git: VaultGit,
-        asr: object | None = None,
+        asr: Asr | None = None,
     ) -> None:
         self._cfg = cfg
         self._store = store
@@ -102,6 +125,38 @@ class Pipeline:
         return self._store.add_message(
             chat_id, message_id, transcript=text, forwarded_from=forwarded_from
         )
+
+    def submit_voice(self, chat_id: int, message_id: int, ogg_path: Path) -> bool:
+        """Копирует аудио в vault/assets и ставит сообщение в очередь.
+
+        Копия делается раньше всего прочего и через временное имя: оборванное
+        копирование не должно остаться файлом, который повторный приём примет за целый.
+        """
+        assets = self._cfg.vault_path / self._cfg.assets_dir
+        assets.mkdir(parents=True, exist_ok=True)
+        suffix = ogg_path.suffix.lower()
+        if suffix not in _AUDIO_SUFFIXES:
+            suffix = _DEFAULT_SUFFIX
+        target = assets / f"voice_{chat_id}_{message_id}{suffix}"
+        if not target.exists():
+            partial = target.with_name(target.name + ".part")
+            shutil.copy2(ogg_path, partial)
+            partial.replace(target)
+        rel = str(target.relative_to(self._cfg.vault_path))
+        return self._store.add_message(chat_id, message_id, audio_path=rel)
+
+    def duration_matches(self, path: Path, declared_s: float) -> bool:
+        """Совпадает ли длина скачанного файла с заявленной Telegram.
+
+        Оборванная загрузка выглядит как короткое целое аудио, и слой подготовки
+        аудио её не видит: источник и результат конвертации сходятся. Заявленная
+        длительность — единственный независимый источник. Допуск — большее из двух
+        секунд и 2% записи; расхождение в любую сторону считается несовпадением.
+        AudioError (файл не читается) не глотается.
+        """
+        actual = probe_duration(path)
+        tolerance = max(_DURATION_TOLERANCE_MIN_S, _DURATION_TOLERANCE_FRACTION * declared_s)
+        return abs(actual - declared_s) <= tolerance
 
     def resume_all(self) -> list[Result]:
         """Периодический проход. Останов сбрасывается: расхождение мог разобрать человек.
@@ -137,9 +192,12 @@ class Pipeline:
                 halted=True,
             )
 
+        if msg.state is State.RECEIVED and msg.audio_path and msg.transcript is None:
+            msg = self._transcribe(msg)
+
         links: tuple[str, ...] = ()
         if msg.state in (State.RECEIVED, State.TRANSCRIBED, State.ENRICHED):
-            if not msg.transcript:
+            if not msg.transcript and not msg.audio_path:
                 return self._fail(msg, "нет транскрипта")
             try:
                 msg, links = self._write(msg)
@@ -157,7 +215,45 @@ class Pipeline:
             links=links,
             error=msg.last_error,
             halted=self._halted and msg.state is State.NOTED,
+            asr_failed=_asr_failed(msg),
         )
+
+    def _transcribe(self, msg: Message) -> Message:
+        """Распознаёт один раз: итог (текст или пустая строка) фиксируется в Store.
+
+        Ловятся только AsrError и AudioError. Остальное — ошибка в коде, и скрывать её
+        значило бы выдать баг за «сбой распознавания».
+        """
+        rel = msg.audio_path
+        if rel is None:
+            raise ValueError("у сообщения нет аудио")
+        try:
+            if self._asr is None:
+                raise AsrError("движок распознавания не настроен")
+            with tempfile.TemporaryDirectory() as tmp:
+                wav = Path(tmp) / "audio.wav"
+                convert_to_wav16k(self._cfg.vault_path / rel, wav)
+                transcript = self._asr.transcribe(wav, lang_hint=_NOTE_LANG)
+        except (AsrError, AudioError) as exc:
+            log.warning("не удалось распознать (%s, %s): %s", msg.chat_id, msg.message_id, exc)
+            self._store.set_state(
+                msg.chat_id,
+                msg.message_id,
+                State.TRANSCRIBED,
+                transcript="",
+                last_error=str(exc),
+                attempts=msg.attempts + 1,
+            )
+        else:
+            self._store.set_state(
+                msg.chat_id,
+                msg.message_id,
+                State.TRANSCRIBED,
+                transcript=transcript.text,
+                enrichment=transcript.engine,
+                last_error=None,
+            )
+        return self._reload(msg)
 
     def _fail(self, msg: Message, reason: str) -> Result:
         self._store.set_state(msg.chat_id, msg.message_id, State.FAILED, last_error=reason)
@@ -201,7 +297,8 @@ class Pipeline:
         transcript = msg.transcript or ""
         # Время берётся из строки приёма, а не из часов: у повтора то же имя файла.
         created = datetime.fromisoformat(msg.received_at).astimezone()
-        title = title_from_transcript(transcript)
+        asr_failed = _asr_failed(msg)
+        title = title_from_transcript(transcript) if transcript else "Голосовая заметка"
         filename = note_filename(created, title)
 
         existing = self._find_own_note(filename.removesuffix(".md"), msg)
@@ -220,9 +317,11 @@ class Pipeline:
                 created=created,
                 tg_chat_id=msg.chat_id,
                 tg_message_id=msg.message_id,
-                lang="ru",
+                lang=_NOTE_LANG,
                 links=links,
-                asr=None,
+                asr=msg.enrichment,
+                asr_failed=asr_failed,
+                audio_rel=msg.audio_path,
                 forwarded_from=msg.forwarded_from,
             )
             path, digest = write_note(
@@ -250,7 +349,8 @@ class Pipeline:
         # первым идёт остановка, вторым — общий повтор.
         try:
             self._git.fetch_and_fast_forward()
-            self._git.commit_paths([rel], f"Add note: {rel}")
+            paths = [rel] + ([msg.audio_path] if msg.audio_path else [])
+            self._git.commit_paths(paths, f"Add note: {rel}")
             self._git.push()
         except InvariantViolation as exc:
             self._halted = True

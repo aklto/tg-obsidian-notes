@@ -6,6 +6,7 @@ import asyncio
 import logging
 import os
 
+from .asr import Asr, OpenAiAsr
 from .bot import run
 from .config import load_config
 from .index import VaultIndex
@@ -44,7 +45,12 @@ def main() -> None:
         author_name=cfg.git_author_name,
         author_email=cfg.git_author_email,
     )
-    pipeline = Pipeline(cfg, store, index, git)
+    asr: Asr | None = None
+    if cfg.openai_api_key:
+        asr = OpenAiAsr(cfg.openai_api_key, model=cfg.asr_model)
+    else:
+        log.warning("OPENAI_API_KEY не задан: голосовые будут сохраняться без расшифровки")
+    pipeline = Pipeline(cfg, store, index, git, asr=asr)
 
     recovered = sum(r.state is State.COMMITTED for r in pipeline.resume_all())
     if recovered:

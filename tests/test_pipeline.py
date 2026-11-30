@@ -4,6 +4,8 @@ from pathlib import Path
 
 import pytest
 
+from tgobsidian.asr import AsrError, Transcript
+from tgobsidian.audio import AudioError
 from tgobsidian.config import Config
 from tgobsidian.index import VaultIndex
 from tgobsidian.pipeline import Pipeline, Result
@@ -444,3 +446,265 @@ def test_resume_all_continues_past_a_message_that_raises(
     monkeypatch.setattr(pipe, "drive", drive)
     results = pipe.resume_all()
     assert [r.state for r in results] == [State.COMMITTED]
+
+
+class StubAsr:
+    def __init__(self, outcome: Transcript | Exception) -> None:
+        self.outcome = outcome
+        self.calls = 0
+
+    def transcribe(self, wav_path: Path, *, lang_hint: str | None = None) -> Transcript:
+        self.calls += 1
+        if isinstance(self.outcome, Exception):
+            raise self.outcome
+        return self.outcome
+
+
+def _tone(path: Path, seconds: float = 2.0, codec: str | None = None) -> Path:
+    cmd = ["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-f", "lavfi"]
+    cmd += ["-i", f"sine=frequency=440:duration={seconds}", "-ac", "1", "-ar", "48000"]
+    if codec:
+        cmd += ["-c:a", codec]
+    subprocess.run([*cmd, str(path)], check=True)
+    return path
+
+
+def _ok(text: str = "Поднять докер на сервере.", lang: str = "ru") -> StubAsr:
+    return StubAsr(Transcript(text=text, lang=lang, engine="gpt-transcribe"))
+
+
+def test_voice_message_becomes_note_with_transcript(env: Env, tmp_path: Path) -> None:
+    cfg, store, index, git = env
+    asr = _ok()
+    pipe = Pipeline(cfg, store, index, git, asr=asr)
+    ogg = _tone(tmp_path / "voice.ogg")
+
+    assert pipe.submit_voice(1, 200, ogg) is True
+    result = pipe.drive(1, 200)
+
+    assert result.state is State.COMMITTED
+    assert result.asr_failed is False
+    assert result.note_rel is not None
+    text = (cfg.vault_path / result.note_rel).read_text(encoding="utf-8")
+    assert "Поднять докер на сервере." in text
+    assert "asr: gpt-transcribe" in text
+    assert "asr_failed" not in text
+    assert "- [[Docker]]" in text
+    assert "![[assets/voice_1_200.ogg]]" in text
+    assert asr.calls == 1
+
+
+def test_note_lang_is_the_hinted_language_not_the_auto_sentinel(
+    env: Env, tmp_path: Path
+) -> None:
+    cfg, store, index, git = env
+    pipe = Pipeline(cfg, store, index, git, asr=_ok(lang="auto"))
+    pipe.submit_voice(1, 200, _tone(tmp_path / "voice.ogg"))
+    result = pipe.drive(1, 200)
+    assert result.note_rel is not None
+    text = (cfg.vault_path / result.note_rel).read_text(encoding="utf-8")
+    assert "lang: ru\n" in text
+    assert "auto" not in text
+
+
+def test_voice_is_transcribed_only_once_across_retries(env: Env, tmp_path: Path) -> None:
+    cfg, store, index, git = env
+    asr = _ok("текст")
+    pipe = Pipeline(cfg, store, index, git, asr=asr)
+    pipe.submit_voice(1, 200, _tone(tmp_path / "voice.ogg"))
+    pipe.drive(1, 200)
+    pipe.drive(1, 200)
+    assert asr.calls == 1
+
+
+def test_voice_is_not_retranscribed_when_note_write_fails_then_retries(
+    env: Env, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg, store, index, git = env
+    asr = _ok("текст")
+    pipe = Pipeline(cfg, store, index, git, asr=asr)
+    pipe.submit_voice(1, 200, _tone(tmp_path / "voice.ogg"))
+
+    def boom(*_a: object, **_k: object) -> None:
+        raise OSError("disk full")
+
+    with monkeypatch.context() as m:
+        m.setattr("tgobsidian.pipeline.write_note", boom)
+        first = pipe.drive(1, 200)
+    assert first.state is State.TRANSCRIBED
+    second = pipe.drive(1, 200)
+    assert second.state is State.COMMITTED
+    assert asr.calls == 1
+
+
+def test_asr_failure_still_creates_note_with_audio(env: Env, tmp_path: Path) -> None:
+    cfg, store, index, git = env
+    pipe = Pipeline(cfg, store, index, git, asr=StubAsr(AsrError("429 rate limit")))
+    pipe.submit_voice(1, 200, _tone(tmp_path / "voice.ogg"))
+    result = pipe.drive(1, 200)
+
+    assert result.state is State.COMMITTED
+    assert result.asr_failed is True
+    assert result.note_rel is not None
+    text = (cfg.vault_path / result.note_rel).read_text(encoding="utf-8")
+    assert "asr_failed: true" in text
+    assert "asr:" not in text.replace("asr_failed:", "")
+    assert "![[assets/" in text
+    assert list((cfg.vault_path / "assets").glob("*.ogg"))
+
+
+def test_asr_failure_is_not_retried_by_later_drive(env: Env, tmp_path: Path) -> None:
+    cfg, store, index, git = env
+    asr = StubAsr(AsrError("boom"))
+    pipe = Pipeline(cfg, store, index, git, asr=asr)
+    pipe.submit_voice(1, 200, _tone(tmp_path / "voice.ogg"))
+    pipe.drive(1, 200)
+    pipe.drive(1, 200)
+    assert asr.calls == 1
+
+
+def test_audio_error_during_conversion_also_yields_note_with_audio(
+    env: Env, tmp_path: Path
+) -> None:
+    cfg, store, index, git = env
+    asr = _ok()
+    pipe = Pipeline(cfg, store, index, git, asr=asr)
+    garbage = tmp_path / "voice.ogg"
+    garbage.write_bytes(b"not audio at all")
+    pipe.submit_voice(1, 200, garbage)
+    result = pipe.drive(1, 200)
+    assert result.state is State.COMMITTED
+    assert result.asr_failed is True
+    assert asr.calls == 0
+    assert list((cfg.vault_path / "assets").glob("*.ogg"))
+
+
+def test_missing_asr_engine_still_saves_audio_note(env: Env, tmp_path: Path) -> None:
+    cfg, store, index, git = env
+    pipe = Pipeline(cfg, store, index, git)
+    pipe.submit_voice(1, 200, _tone(tmp_path / "voice.ogg"))
+    result = pipe.drive(1, 200)
+    assert result.state is State.COMMITTED
+    assert result.asr_failed is True
+
+
+def test_asr_failure_commits_both_note_and_audio(env: Env, tmp_path: Path) -> None:
+    cfg, store, index, git = env
+    pipe = Pipeline(cfg, store, index, git, asr=StubAsr(AsrError("boom")))
+    pipe.submit_voice(1, 200, _tone(tmp_path / "voice.ogg"))
+    pipe.drive(1, 200)
+    changed = subprocess.run(
+        ["git", "-c", "core.quotepath=off", "show", "--name-only", "--format=", "HEAD"],
+        cwd=cfg.vault_path,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.splitlines()
+    assert any(p.startswith("Inbox/") for p in changed)
+    assert any(p.startswith("assets/") for p in changed)
+
+
+def test_successful_voice_commit_also_contains_the_audio(env: Env, tmp_path: Path) -> None:
+    cfg, store, index, git = env
+    pipe = Pipeline(cfg, store, index, git, asr=_ok())
+    pipe.submit_voice(1, 200, _tone(tmp_path / "voice.ogg"))
+    pipe.drive(1, 200)
+    changed = subprocess.run(
+        ["git", "-c", "core.quotepath=off", "show", "--name-only", "--format=", "HEAD"],
+        cwd=cfg.vault_path,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.splitlines()
+    assert sorted(p.split("/")[0] for p in changed) == ["Inbox", "assets"]
+
+
+def test_unexpected_asr_exception_is_not_swallowed_and_audio_survives(
+    env: Env, tmp_path: Path
+) -> None:
+    cfg, store, index, git = env
+    pipe = Pipeline(cfg, store, index, git, asr=StubAsr(KeyError("bug")))
+    pipe.submit_voice(1, 200, _tone(tmp_path / "voice.ogg"))
+    with pytest.raises(KeyError):
+        pipe.drive(1, 200)
+    assert list((cfg.vault_path / "assets").glob("*.ogg"))
+    stored = store.get(1, 200)
+    assert stored is not None
+    assert stored.state is State.RECEIVED
+    assert stored.audio_path is not None
+
+
+def test_submit_voice_saves_audio_and_is_idempotent(env: Env, tmp_path: Path) -> None:
+    cfg, store, index, git = env
+    pipe = Pipeline(cfg, store, index, git, asr=_ok())
+    ogg = _tone(tmp_path / "voice.ogg")
+    assert pipe.submit_voice(1, 200, ogg) is True
+    assert pipe.submit_voice(1, 200, ogg) is False
+    saved = list((cfg.vault_path / "assets").iterdir())
+    assert [p.name for p in saved] == ["voice_1_200.ogg"]
+    assert saved[0].read_bytes() == ogg.read_bytes()
+
+
+def test_submit_voice_leaves_no_partial_file_behind(env: Env, tmp_path: Path) -> None:
+    cfg, store, index, git = env
+    pipe = Pipeline(cfg, store, index, git, asr=_ok())
+    pipe.submit_voice(1, 200, _tone(tmp_path / "voice.ogg"))
+    assert [p.name for p in (cfg.vault_path / "assets").iterdir()] == ["voice_1_200.ogg"]
+
+
+def test_submit_voice_keeps_a_known_audio_extension_and_normalises_unknown(
+    env: Env, tmp_path: Path
+) -> None:
+    cfg, store, index, git = env
+    pipe = Pipeline(cfg, store, index, git, asr=_ok())
+    src = _tone(tmp_path / "a.mp3", codec="libmp3lame")
+    odd = tmp_path / "a.md"
+    odd.write_bytes(src.read_bytes())
+    pipe.submit_voice(1, 1, src)
+    pipe.submit_voice(1, 2, odd)
+    names = sorted(p.name for p in (cfg.vault_path / "assets").iterdir())
+    assert names == ["voice_1_1.mp3", "voice_1_2.ogg"]
+
+
+def test_duration_matches_accepts_exact_and_rounded(env: Env, tmp_path: Path) -> None:
+    cfg, store, index, git = env
+    pipe = Pipeline(cfg, store, index, git)
+    ogg = _tone(tmp_path / "v.ogg", seconds=10, codec="libopus")
+    assert pipe.duration_matches(ogg, 10.0)
+    assert pipe.duration_matches(ogg, 11.0)
+    assert pipe.duration_matches(ogg, 9.0)
+
+
+def test_duration_matches_rejects_truncated_container(env: Env, tmp_path: Path) -> None:
+    cfg, store, index, git = env
+    pipe = Pipeline(cfg, store, index, git)
+    full = _tone(tmp_path / "full.ogg", seconds=30, codec="libopus")
+    data = full.read_bytes()
+    cut = tmp_path / "cut.ogg"
+    cut.write_bytes(data[: int(len(data) * 0.4)])
+    assert not pipe.duration_matches(cut, 30.0)
+
+
+def test_duration_matches_rejects_gross_mismatch_both_ways(env: Env, tmp_path: Path) -> None:
+    cfg, store, index, git = env
+    pipe = Pipeline(cfg, store, index, git)
+    ogg = _tone(tmp_path / "v.ogg", seconds=10, codec="libopus")
+    assert not pipe.duration_matches(ogg, 30.0)
+    assert not pipe.duration_matches(ogg, 3.0)
+
+
+def test_duration_tolerance_scales_for_long_recordings(env: Env, tmp_path: Path) -> None:
+    cfg, store, index, git = env
+    pipe = Pipeline(cfg, store, index, git)
+    ogg = _tone(tmp_path / "v.ogg", seconds=100, codec="libopus")
+    assert pipe.duration_matches(ogg, 101.5)
+    assert not pipe.duration_matches(ogg, 110.0)
+
+
+def test_duration_matches_propagates_audio_error_for_garbage(env: Env, tmp_path: Path) -> None:
+    cfg, store, index, git = env
+    pipe = Pipeline(cfg, store, index, git)
+    bad = tmp_path / "bad.ogg"
+    bad.write_bytes(b"garbage")
+    with pytest.raises(AudioError):
+        pipe.duration_matches(bad, 5.0)

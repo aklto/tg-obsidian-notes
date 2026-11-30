@@ -273,3 +273,47 @@ def test_secrets_in_error_do_not_survive_into_reply() -> None:
     )
     assert CFG.tg_token not in text
     assert "sk-live-key" not in text
+
+
+async def test_uri_failure_after_commit_replies_without_link_not_internal_error() -> None:
+    pipe = _fake_pipeline()
+    pipe.obsidian_uri.side_effect = RuntimeError("boom")
+    on_text = _handlers(build_dispatcher(CFG, pipe))[0]
+    msg = _fake_message(1, "привет")
+    await on_text(msg)
+    msg.answer.assert_awaited_once()
+    reply = msg.answer.await_args.args[0]
+    assert reply != INTERNAL_ERROR_REPLY
+    assert "Inbox/a.md" in reply
+    assert "obsidian://" not in reply
+
+
+async def test_handler_passes_config_secrets_to_reply() -> None:
+    cfg = Config(
+        tg_token="111:tok-secret",
+        allowed_chat_ids=frozenset({1}),
+        vault_path=Path("/v"),
+        db_path=Path("/d"),
+        openai_api_key="sk-live-key",
+    )
+    pipe = _fake_pipeline()
+    pipe.drive.return_value = Result(
+        note_rel="Inbox/a.md",
+        state=State.NOTED,
+        error="push to https://x/111:tok-secret failed, key sk-live-key",
+    )
+    on_text = _handlers(build_dispatcher(cfg, pipe))[0]
+    msg = _fake_message(1, "привет")
+    await on_text(msg)
+    reply = msg.answer.await_args.args[0]
+    assert "tok-secret" not in reply
+    assert "sk-live-key" not in reply
+
+
+async def test_secret_in_note_path_is_masked_in_final_reply() -> None:
+    pipe = _fake_pipeline()
+    pipe.drive.return_value = Result(note_rel=f"Inbox/{CFG.tg_token}.md", state=State.COMMITTED)
+    on_text = _handlers(build_dispatcher(CFG, pipe))[0]
+    msg = _fake_message(1, "привет")
+    await on_text(msg)
+    assert CFG.tg_token not in msg.answer.await_args.args[0]

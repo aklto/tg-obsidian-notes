@@ -45,16 +45,20 @@ _ERROR_LIMIT = 300
 _URL_CREDENTIALS = re.compile(r"(://)[^/\s@]+@")
 
 
+def _redact(text: str, secrets: Iterable[str]) -> str:
+    for secret in secrets:
+        if secret:
+            text = text.replace(secret, "[скрыто]")
+    return text
+
+
 def _safe_error(error: str | None, secrets: Iterable[str]) -> str:
     """Текст ошибки git может содержать URL с учётными данными: прячем и обрезаем.
 
     Лучшее усилие, не гарантия: секреты вырезаются до обрезки, но закодированные
     или нестандартные формы не ловятся.
     """
-    text = error or ""
-    for secret in secrets:
-        if secret:
-            text = text.replace(secret, "[скрыто]")
+    text = _redact(error or "", secrets)
     text = _URL_CREDENTIALS.sub(r"\1[скрыто]@", text)
     return text if len(text) <= _ERROR_LIMIT else text[:_ERROR_LIMIT] + "…"
 
@@ -103,8 +107,6 @@ def build_dispatcher(cfg: Config, pipeline: Pipeline) -> Dispatcher:
                 forwarded_from=origin.type if origin is not None else None,
             )
             result = pipeline.drive(message.chat.id, message.message_id)
-            uri = pipeline.obsidian_uri(result.note_rel) if result.note_rel else None
-            reply = reply_text(result, uri, secrets)
         except Exception:
             # aiogram подтверждает обновление и после исключения: без ответа
             # потерянное сообщение осталось бы незамеченным.
@@ -114,8 +116,15 @@ def build_dispatcher(cfg: Config, pipeline: Pipeline) -> Dispatcher:
             except Exception:
                 log.exception("не удалось отправить ответ об ошибке")
             return
-        # Заметка уже сохранена: сбой отправки не повод просить повторить сообщение,
-        # повтор получил бы другой message_id и создал бы дубль.
+        # Всё ниже выполняется после коммита: сбой здесь не повод просить повторить
+        # сообщение, повтор получил бы другой message_id и создал бы дубль.
+        uri: str | None = None
+        if result.note_rel:
+            try:
+                uri = pipeline.obsidian_uri(result.note_rel)
+            except Exception:
+                log.exception("не удалось собрать ссылку obsidian://, отвечаю без неё")
+        reply = _redact(reply_text(result, uri, secrets), secrets)
         try:
             await message.answer(reply)
         except Exception:

@@ -134,6 +134,12 @@ class Store:
         return self._row_to_message(row) if row else None
 
     def set_state(self, chat_id: int, message_id: int, state: State, **updates: object) -> None:
+        """Переводит сообщение в новое состояние.
+
+        Поднимает ValueError на неизвестное поле и LookupError, если строки нет:
+        молча потерянный переход состояния недопустим в модуле, смысл которого —
+        переживать аварийную остановку.
+        """
         unknown = set(updates) - _UPDATABLE
         if unknown:
             raise ValueError(f"нельзя обновить поля: {sorted(unknown)}")
@@ -141,7 +147,9 @@ class Store:
         sql = "UPDATE messages SET state=?" + (f", {assignments}" if updates else "")
         sql += " WHERE chat_id=? AND message_id=?"
         params = [state.value, *updates.values(), chat_id, message_id]
-        self._conn.execute(sql, params)
+        cur = self._conn.execute(sql, params)
+        if cur.rowcount == 0:
+            raise LookupError(f"нет сообщения ({chat_id}, {message_id})")
 
     def pending(self) -> list[Message]:
         rows = self._conn.execute(

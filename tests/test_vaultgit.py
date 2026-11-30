@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from tgobsidian.vaultgit import InvariantViolation, PushFailed, VaultGit
+from tgobsidian.vaultgit import GitError, InvariantViolation, PushFailed, VaultGit, _describe
 
 
 def run(cwd: Path, *args: str) -> str:
@@ -113,3 +113,101 @@ def test_commit_is_idempotent_when_nothing_changed(repos: tuple[Path, Path, Path
     before = g.current_sha()
     sha = g.commit_paths(["seed.md"], "feat: nothing new")
     assert sha == before
+
+
+def test_commit_does_not_sweep_in_foreign_staged_files(repos: tuple[Path, Path, Path]) -> None:
+    _, pi, _ = repos
+    (pi / "owner_wip.md").write_text("wip", encoding="utf-8")
+    run(pi, "add", "owner_wip.md")
+    (pi / "bot.md").write_text("bot", encoding="utf-8")
+    git(pi).commit_paths(["bot.md"], "feat: bot only")
+    files = run(pi, "show", "--name-only", "--format=", "HEAD").split()
+    assert files == ["bot.md"]
+    assert run(pi, "diff", "--cached", "--name-only") == "owner_wip.md"
+
+
+def test_commit_noop_when_only_foreign_files_staged(repos: tuple[Path, Path, Path]) -> None:
+    _, pi, _ = repos
+    (pi / "owner_wip.md").write_text("wip", encoding="utf-8")
+    run(pi, "add", "owner_wip.md")
+    g = git(pi)
+    before = g.current_sha()
+    assert g.commit_paths(["seed.md"], "feat: nothing") == before
+    assert run(pi, "rev-parse", "HEAD") == before
+
+
+def test_dirty_tree_blocking_merge_is_giterror_not_invariant(
+    repos: tuple[Path, Path, Path],
+) -> None:
+    _, pi, mac = repos
+    (mac / "owner.md").write_text("owner", encoding="utf-8")
+    run(mac, "add", "owner.md")
+    run(mac, "commit", "-m", "owner note")
+    run(mac, "push", "origin", "main")
+    (pi / "owner.md").write_text("stray", encoding="utf-8")
+
+    with pytest.raises(GitError) as info:
+        git(pi).fetch_and_fast_forward()
+    assert not isinstance(info.value, InvariantViolation)
+    assert "разошлись" not in str(info.value)
+
+
+def test_local_ahead_of_remote_is_fine(repos: tuple[Path, Path, Path]) -> None:
+    _, pi, _ = repos
+    (pi / "bot.md").write_text("bot", encoding="utf-8")
+    g = git(pi)
+    sha = g.commit_paths(["bot.md"], "feat: bot")
+    g.fetch_and_fast_forward()
+    assert g.current_sha() == sha
+
+
+def test_failed_commit_leaves_nothing_staged(
+    repos: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, pi, _ = repos
+    (pi / "bot.md").write_text("bot", encoding="utf-8")
+    g = git(pi)
+    real_run = g._run
+
+    def fake_run(*args: str, **kwargs: float) -> subprocess.CompletedProcess[str]:
+        if "commit" in args:
+            return subprocess.CompletedProcess(args, 1, "", "boom")
+        return real_run(*args, **kwargs)
+
+    monkeypatch.setattr(g, "_run", fake_run)
+    with pytest.raises(GitError):
+        g.commit_paths(["bot.md"], "feat: bot")
+    assert run(pi, "diff", "--cached", "--name-only") == ""
+
+
+def _raise(exc: BaseException):  # type: ignore[no-untyped-def]
+    def inner(*args: object, **kwargs: object) -> None:
+        raise exc
+
+    return inner
+
+
+def test_timeout_becomes_giterror_on_fetch_and_pushfailed_on_push(
+    repos: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, pi, _ = repos
+    g = git(pi)
+    monkeypatch.setattr(subprocess, "run", _raise(subprocess.TimeoutExpired("git", 1)))
+    with pytest.raises(GitError):
+        g.fetch_and_fast_forward()
+    with pytest.raises(PushFailed):
+        g.push()
+
+
+def test_missing_git_binary_becomes_giterror(
+    repos: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, pi, _ = repos
+    monkeypatch.setattr(subprocess, "run", _raise(FileNotFoundError("git")))
+    with pytest.raises(GitError):
+        git(pi).current_sha()
+
+
+def test_describe_skips_config_prefix() -> None:
+    args = ("-c", "user.name=x", "-c", "user.email=y", "commit", "-m", "m")
+    assert _describe(args) == "commit"

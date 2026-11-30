@@ -24,6 +24,10 @@ from pathlib import Path
 # таймаут, и stdin закрыт, чтобы он не ждал ввода. Урок из git-слоя.
 _FFMPEG_TIMEOUT = 120.0
 _STDERR_LIMIT = 500
+# Допустимая потеря при конвертации: не меньше секунды или 1% длины.
+_LOSS_MIN_S = 1.0
+_LOSS_FRACTION = 0.01
+_MIN_TAIL_S = 0.5
 
 
 class AudioError(RuntimeError):
@@ -80,30 +84,39 @@ def probe_duration(path: Path) -> float:
 
 
 def convert_to_wav16k(src: Path, dst: Path) -> None:
+    """Конвертирует в wav 16 кГц моно s16.
+
+    ffmpeg выходит с кодом 0, даже если в середине потока повреждены данные, и
+    просто выкидывает испорченный кусок. Поэтому длительность результата
+    сверяется с длительностью источника, и заметная потеря даёт AudioError.
+
+    Проверка НЕ ловит обрыв файла при скачивании: контейнер тогда сам
+    сообщает укороченную длительность, и источник с результатом сходятся.
+    Сравнить с настоящей длиной записи можно только по данным Telegram
+    (voice.duration), это забота вызывающего.
+    """
     if not src.exists():
         raise AudioError(f"нет исходного файла: {src}")
     try:
         dst.parent.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         raise AudioError(f"не удалось создать каталог {dst.parent}: {exc}") from exc
-    _run(
-        [
-            "ffmpeg",
-            "-nostdin",
-            "-loglevel",
-            "error",
-            "-y",
-            "-i",
-            str(src),
-            "-ac",
-            "1",
-            "-ar",
-            "16000",
-            "-sample_fmt",
-            "s16",
-            str(dst),
-        ]
-    )
+    try:
+        src_duration = probe_duration(src)
+        _run(
+            [
+                "ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-i", str(src),
+                "-ac", "1", "-ar", "16000", "-sample_fmt", "s16", str(dst),
+            ]
+        )  # fmt: skip
+        dst_duration = probe_duration(dst)
+        if dst_duration < src_duration - max(_LOSS_MIN_S, _LOSS_FRACTION * src_duration):
+            raise AudioError(
+                f"результат короче источника: {dst_duration:.2f} с вместо {src_duration:.2f} с"
+            )
+    except AudioError:
+        dst.unlink(missing_ok=True)
+        raise
 
 
 def split_wav(
@@ -111,7 +124,9 @@ def split_wav(
 ) -> list[Path]:
     """Нарезает аудио на перекрывающиеся куски. Короткое возвращает как есть.
 
-    Каталог out_dir и созданные в нём куски остаются на совести вызывающего.
+    Возвращаемый список может быть ровно [src]: вызывающий должен удалять
+    out_dir целиком и не удалять возвращённые пути по одному, иначе пропадёт
+    исходный файл.
     """
     if chunk_s <= 0 or overlap_s < 0 or overlap_s >= chunk_s:
         # Отрицательное перекрытие оставило бы между кусками дыры.
@@ -129,32 +144,24 @@ def split_wav(
     # кончается на count*step + overlap_s >= duration, потому что
     # count >= (duration - overlap_s) / step. Хвост не теряется.
     count = math.ceil((duration - overlap_s) / step)
+    # Хвост короче _MIN_TAIL_S провайдер может отвергнуть как пустой файл.
+    # Последний кусок читается до конца потока, так что при слиянии он сам
+    # захватывает этот хвост.
+    if count > 1 and duration - (count - 1) * step < _MIN_TAIL_S:
+        count -= 1
     parts: list[Path] = []
     for i in range(count):
-        start = i * step
         dst = out_dir / f"{src.stem}.part{i:03d}.wav"
+        # У последнего куска нет -t: он читает до конца потока и не зависит от
+        # того, насколько честно заголовок контейнера указывает длительность.
+        length = [] if i == count - 1 else ["-t", f"{chunk_s}"]
         _run(
             [
-                "ffmpeg",
-                "-nostdin",
-                "-loglevel",
-                "error",
-                "-y",
-                "-ss",
-                f"{start}",
-                "-t",
-                f"{chunk_s}",
-                "-i",
-                str(src),
-                "-ac",
-                "1",
-                "-ar",
-                "16000",
-                "-sample_fmt",
-                "s16",
-                str(dst),
+                "ffmpeg", "-nostdin", "-loglevel", "error", "-y",
+                "-ss", f"{i * step}", *length, "-i", str(src),
+                "-ac", "1", "-ar", "16000", "-sample_fmt", "s16", str(dst),
             ]
-        )
+        )  # fmt: skip
         parts.append(dst)
     return parts
 

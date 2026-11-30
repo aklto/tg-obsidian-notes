@@ -1,6 +1,8 @@
+from datetime import datetime
 from pathlib import Path
 
 from tgobsidian.index import VaultIndex, normalize, stem_tokens
+from tgobsidian.notes import NoteContent, render_note, write_note
 
 
 def make_note(vault: Path, rel: str, *, aliases: list[str] | None = None, body: str = "x"):
@@ -115,3 +117,65 @@ def test_validate_links_matches_by_alias(tmp_path: Path):
     known, unknown = idx.validate_links(["Докер"])
     assert known == ["Docker"]
     assert unknown == []
+
+
+def test_find_mentions_matches_title_longer_than_six_tokens(tmp_path: Path):
+    title = "Деплой на сервере через докер и сабмодули"
+    make_note(tmp_path, f"Inbox/{title}.md")
+    idx = VaultIndex(tmp_path)
+    idx.rebuild()
+    assert idx.find_mentions(f"вчера: {title.lower()}") == [title]
+
+
+def test_rebuild_reads_block_list_aliases(tmp_path: Path):
+    path = tmp_path / "Inbox" / "Docker.md"
+    path.parent.mkdir(parents=True)
+    path.write_text("---\naliases:\n  - докер\n  - контейнеры\n---\nx", encoding="utf-8")
+    idx = VaultIndex(tmp_path)
+    idx.rebuild()
+    assert idx.entries()[0].aliases == ("докер", "контейнеры")
+    assert idx.find_mentions("развернуть на докере") == ["Docker"]
+
+
+def test_aliases_written_by_render_note_round_trip(tmp_path: Path):
+    # Единственный тест, который пересекает границу модулей: индекс обязан читать
+    # ровно то, что пишет notes.py, включая квотированные значения, содержащие запятую.
+    content = NoteContent(
+        title="Docker",
+        body="x",
+        created=datetime(2026, 1, 1, 12, 0),
+        tg_chat_id=1,
+        tg_message_id=2,
+        lang="ru",
+        aliases=("докер", "Smith, John", "yes"),
+    )
+    write_note(tmp_path, "Inbox", "Docker.md", render_note(content))
+    idx = VaultIndex(tmp_path)
+    idx.rebuild()
+    assert idx.entries()[0].aliases == ("докер", "Smith, John", "yes")
+    assert idx.find_mentions("говорил про smith john вчера") == ["Docker"]
+
+
+def test_rebuild_survives_non_utf8_file(tmp_path: Path):
+    make_note(tmp_path, "Inbox/Good.md")
+    (tmp_path / "Inbox" / "Bad.md").write_bytes(b"\xff\xfe---\naliases: [x]\n---\n")
+    idx = VaultIndex(tmp_path)
+    idx.rebuild()
+    assert "Good" in {e.title for e in idx.entries()}
+
+
+def test_title_wins_over_another_notes_alias(tmp_path: Path):
+    make_note(tmp_path, "A/Alpha.md", aliases=["Beta"])
+    make_note(tmp_path, "B/Beta.md")
+    idx = VaultIndex(tmp_path)
+    idx.rebuild()
+    assert idx.find_mentions("про beta") == ["Beta"]
+    assert idx.validate_links(["Beta"]) == (["Beta"], [])
+
+
+def test_rebuild_skips_nested_ignored_dirs_but_not_note_named_like_one(tmp_path: Path):
+    make_note(tmp_path, "Projects/assets/Junk.md")
+    make_note(tmp_path, "assets.md")
+    idx = VaultIndex(tmp_path)
+    idx.rebuild()
+    assert {e.title for e in idx.entries()} == {"assets"}

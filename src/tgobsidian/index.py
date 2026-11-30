@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -36,8 +37,12 @@ _RU = cast("_Stemmer", snowballstemmer.stemmer("russian"))
 _EN = cast("_Stemmer", snowballstemmer.stemmer("english"))
 
 _TOKEN = re.compile(r"[0-9a-zA-Zа-яёА-ЯЁ]+")
-_ALIASES_LINE = re.compile(r"^aliases:\s*\[(.*)\]\s*$", re.MULTILINE)
-_MAX_NGRAM = 6
+# Obsidian пишет алиасы двумя способами: строкой `aliases: [a, b]` и блоком через дефисы.
+_ALIASES_INLINE = re.compile(r"^aliases:\s*\[(.*)\]\s*$", re.MULTILINE)
+_ALIASES_BLOCK = re.compile(r"^aliases:[ \t]*\r?$\n((?:[ \t]*-[ \t]*.+\r?$\n?)+)", re.MULTILINE)
+_BLOCK_ITEM = re.compile(r"^[ \t]*-[ \t]*(.+?)[ \t]*\r?$", re.MULTILINE)
+# Верхняя граница нужна только как защита от абсурдно длинного заголовка.
+_NGRAM_HARD_CAP = 16
 
 
 def normalize(text: str) -> str:
@@ -51,6 +56,54 @@ def stem_tokens(text: str) -> list[str]:
         stemmer = _RU if re.search(r"[а-я]", token) else _EN
         out.append(stemmer.stemWord(token))
     return out
+
+
+def _split_flow_sequence(body: str) -> list[str]:
+    """Делит содержимое `[...]` по запятым, не разрывая закавыченные элементы.
+
+    Наш же писатель квотит небезопасные значения, поэтому алиас «Smith, John»
+    приезжает в кавычках и содержит запятую. Наивное деление строки по запятым
+    разорвало бы такой элемент.
+    """
+    items: list[str] = []
+    current: list[str] = []
+    quote: str | None = None
+    escaped = False
+    for char in body:
+        if escaped:
+            current.append(char)
+            escaped = False
+        elif quote == '"' and char == "\\":
+            current.append(char)
+            escaped = True
+        elif quote is not None:
+            current.append(char)
+            if char == quote:
+                quote = None
+        elif char in "\"'":
+            current.append(char)
+            quote = char
+        elif char == ",":
+            items.append("".join(current))
+            current = []
+        else:
+            current.append(char)
+    items.append("".join(current))
+    return [item.strip() for item in items if item.strip()]
+
+
+def _unquote_scalar(item: str) -> str:
+    """Снимает кавычки и декодирует escape-последовательности YAML-скаляра."""
+    value = item.strip()
+    if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
+        try:
+            decoded = json.loads(value)
+        except ValueError:
+            return value[1:-1]
+        return decoded if isinstance(decoded, str) else value[1:-1]
+    if len(value) >= 2 and value[0] == "'" and value[-1] == "'":
+        return value[1:-1].replace("''", "'")
+    return value
 
 
 def _key(text: str) -> str:
@@ -75,24 +128,38 @@ class VaultIndex:
         self._ignore = ignore_dirs
         self._entries: list[IndexEntry] = []
         self._by_key: dict[str, str] = {}
+        self._max_ngram = 1
 
     def rebuild(self) -> None:
+        """Пересобирает индекс заново.
+
+        Сначала в ключи попадают все заголовки, потом все алиасы: при совпадении
+        ключа заголовок настоящей заметки не должен проигрывать чужому алиасу
+        только из-за порядка файлов.
+        """
         entries: list[IndexEntry] = []
-        by_key: dict[str, str] = {}
         for path in sorted(self._vault.rglob("*.md")):
             rel = path.relative_to(self._vault)
-            if rel.parts and rel.parts[0] in self._ignore:
+            if any(part in self._ignore for part in rel.parts[:-1]):
                 continue
-            title = path.stem
-            aliases = self._read_aliases(path)
-            entry = IndexEntry(path=str(rel), title=title, aliases=aliases)
-            entries.append(entry)
-            for name in (title, *aliases):
-                key = _key(name)
+            entries.append(
+                IndexEntry(path=str(rel), title=path.stem, aliases=self._read_aliases(path))
+            )
+
+        by_key: dict[str, str] = {}
+        for entry in entries:
+            key = _key(entry.title)
+            if key:
+                by_key.setdefault(key, entry.title)
+        for entry in entries:
+            for alias in entry.aliases:
+                key = _key(alias)
                 if key:
-                    by_key.setdefault(key, title)
+                    by_key.setdefault(key, entry.title)
+
         self._entries = entries
         self._by_key = by_key
+        self._max_ngram = min(max((len(k.split()) for k in by_key), default=1), _NGRAM_HARD_CAP)
 
     def entries(self) -> list[IndexEntry]:
         return list(self._entries)
@@ -106,7 +173,7 @@ class VaultIndex:
         tokens = stem_tokens(text)
         used: set[int] = set()
         found: list[str] = []
-        for size in range(min(_MAX_NGRAM, len(tokens)), 0, -1):
+        for size in range(min(self._max_ngram, len(tokens)), 0, -1):
             for start in range(0, len(tokens) - size + 1):
                 positions = range(start, start + size)
                 if any(p in used for p in positions):
@@ -134,16 +201,26 @@ class VaultIndex:
 
     @staticmethod
     def _read_aliases(path: Path) -> tuple[str, ...]:
+        """Читает алиасы из frontmatter в обеих формах, которые пишет Obsidian.
+
+        Один нечитаемый или не-UTF-8 файл не должен обрушивать пересборку индекса,
+        поэтому исключения ловятся и дают пустой набор алиасов.
+        """
         try:
             text = path.read_text(encoding="utf-8")
-        except OSError:
+        except (OSError, UnicodeDecodeError):
             return ()
         if not text.startswith("---"):
             return ()
         end = text.find("\n---", 3)
         head = text[: end if end > 0 else len(text)]
-        match = _ALIASES_LINE.search(head)
-        if not match:
-            return ()
-        items = [part.strip() for part in match.group(1).split(",")]
-        return tuple(item for item in items if item)
+
+        inline = _ALIASES_INLINE.search(head)
+        if inline:
+            items = _split_flow_sequence(inline.group(1))
+        else:
+            block = _ALIASES_BLOCK.search(head)
+            if not block:
+                return ()
+            items = _BLOCK_ITEM.findall(block.group(1))
+        return tuple(filter(None, (_unquote_scalar(item) for item in items)))

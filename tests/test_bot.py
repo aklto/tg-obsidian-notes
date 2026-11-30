@@ -251,3 +251,25 @@ def test_config_repr_hides_secrets() -> None:
         openai_api_key="sk-secret",
     )
     assert "secret" not in repr(cfg)
+
+
+async def test_failed_final_send_does_not_ask_to_resend() -> None:
+    pipe = _fake_pipeline()
+    on_text = _handlers(build_dispatcher(CFG, pipe))[0]
+    msg = _fake_message(1, "привет")
+    msg.answer.side_effect = RuntimeError("network blip")
+    await on_text(msg)
+    pipe.drive.assert_called_once()
+    msg.answer.assert_awaited_once()
+    assert msg.answer.await_args.args[0] != INTERNAL_ERROR_REPLY
+
+
+def test_secrets_in_error_do_not_survive_into_reply() -> None:
+    err = f"fatal: bot{CFG.tg_token} and sk-live-key " + "x" * 400
+    text = reply_text(
+        Result(note_rel="a.md", state=State.NOTED, error=err),
+        None,
+        (CFG.tg_token, "sk-live-key"),
+    )
+    assert CFG.tg_token not in text
+    assert "sk-live-key" not in text

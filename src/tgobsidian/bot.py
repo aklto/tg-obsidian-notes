@@ -21,7 +21,7 @@ import asyncio
 import contextlib
 import logging
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.types import Message as TgMessage
@@ -45,9 +45,17 @@ _ERROR_LIMIT = 300
 _URL_CREDENTIALS = re.compile(r"(://)[^/\s@]+@")
 
 
-def _safe_error(error: str | None) -> str:
-    """Текст ошибки git может содержать URL с учётными данными: прячем и обрезаем."""
-    text = _URL_CREDENTIALS.sub(r"\1[скрыто]@", error or "")
+def _safe_error(error: str | None, secrets: Iterable[str]) -> str:
+    """Текст ошибки git может содержать URL с учётными данными: прячем и обрезаем.
+
+    Лучшее усилие, не гарантия: секреты вырезаются до обрезки, но закодированные
+    или нестандартные формы не ловятся.
+    """
+    text = error or ""
+    for secret in secrets:
+        if secret:
+            text = text.replace(secret, "[скрыто]")
+    text = _URL_CREDENTIALS.sub(r"\1[скрыто]@", text)
     return text if len(text) <= _ERROR_LIMIT else text[:_ERROR_LIMIT] + "…"
 
 
@@ -55,12 +63,12 @@ def is_allowed(cfg: Config, chat_id: int) -> bool:
     return chat_id in cfg.allowed_chat_ids
 
 
-def reply_text(result: Result, uri: str | None) -> str:
+def reply_text(result: Result, uri: str | None, secrets: Iterable[str] = ()) -> str:
     if result.halted:
         return (
             "Синхронизация остановлена: истории git разошлись, сам я это не "
             "развожу. Заметка не потеряна и уедет сразу после того, как ты "
-            f"разберёшься с расхождением. Подробности: {_safe_error(result.error)}"
+            f"разберёшься с расхождением. Подробности: {_safe_error(result.error, secrets)}"
         )
     if result.state is State.COMMITTED:
         lines = [f"Заметка сохранена: {result.note_rel}"]
@@ -72,13 +80,14 @@ def reply_text(result: Result, uri: str | None) -> str:
     if result.state is State.NOTED:
         return (
             f"Заметка сохранена локально: {result.note_rel}\n"
-            f"Синк отложен, повторю позже. Причина: {_safe_error(result.error)}"
+            f"Синк отложен, повторю позже. Причина: {_safe_error(result.error, secrets)}"
         )
-    return f"Не получилось: {_safe_error(result.error)}"
+    return f"Не получилось: {_safe_error(result.error, secrets)}"
 
 
 def build_dispatcher(cfg: Config, pipeline: Pipeline) -> Dispatcher:
     dp = Dispatcher()
+    secrets = tuple(x for x in (cfg.tg_token, cfg.openai_api_key) if x)
 
     @dp.message(F.text)
     async def on_text(message: TgMessage) -> None:
@@ -95,8 +104,7 @@ def build_dispatcher(cfg: Config, pipeline: Pipeline) -> Dispatcher:
             )
             result = pipeline.drive(message.chat.id, message.message_id)
             uri = pipeline.obsidian_uri(result.note_rel) if result.note_rel else None
-            reply = reply_text(result, uri).replace(cfg.tg_token, "[token]")
-            await message.answer(reply)
+            reply = reply_text(result, uri, secrets)
         except Exception:
             # aiogram подтверждает обновление и после исключения: без ответа
             # потерянное сообщение осталось бы незамеченным.
@@ -105,6 +113,13 @@ def build_dispatcher(cfg: Config, pipeline: Pipeline) -> Dispatcher:
                 await message.answer(INTERNAL_ERROR_REPLY)
             except Exception:
                 log.exception("не удалось отправить ответ об ошибке")
+            return
+        # Заметка уже сохранена: сбой отправки не повод просить повторить сообщение,
+        # повтор получил бы другой message_id и создал бы дубль.
+        try:
+            await message.answer(reply)
+        except Exception:
+            log.exception("не удалось отправить ответ")
 
     @dp.message()
     async def on_other(message: TgMessage) -> None:

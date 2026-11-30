@@ -12,6 +12,7 @@ from aiogram import Dispatcher
 from tgobsidian import bot
 from tgobsidian.__main__ import _RedactingFormatter
 from tgobsidian.bot import (
+    INTERNAL_ERROR_REPLY,
     UNSUPPORTED_REPLY,
     build_dispatcher,
     is_allowed,
@@ -86,8 +87,9 @@ def test_reply_without_links_omits_links_section() -> None:
     assert "Связи" not in text
 
 
-def test_unsupported_reply_is_explicit() -> None:
+def test_unsupported_reply_is_explicit_and_does_not_claim_voice() -> None:
     assert "не поддерж" in UNSUPPORTED_REPLY.lower()
+    assert "голос" not in UNSUPPORTED_REPLY.lower()
 
 
 def _handlers(dp: Dispatcher) -> list[Any]:
@@ -212,3 +214,40 @@ def test_log_formatter_redacts_token_in_message_and_traceback() -> None:
     out = fmt.format(record)
     assert CFG.tg_token not in out
     assert "[token]" in out
+
+
+async def test_submit_failure_gets_fixed_reply_without_exception_text() -> None:
+    pipe = _fake_pipeline()
+    pipe.submit_text.side_effect = RuntimeError("disk full at /secret/path")
+    on_text = _handlers(build_dispatcher(CFG, pipe))[0]
+    msg = _fake_message(1, "привет")
+    await on_text(msg)
+    msg.answer.assert_awaited_once_with(INTERNAL_ERROR_REPLY)
+    assert "secret" not in INTERNAL_ERROR_REPLY
+
+
+async def test_failing_error_reply_does_not_raise() -> None:
+    pipe = _fake_pipeline()
+    pipe.submit_text.side_effect = RuntimeError("x")
+    on_text = _handlers(build_dispatcher(CFG, pipe))[0]
+    msg = _fake_message(1, "привет")
+    msg.answer.side_effect = RuntimeError("send failed")
+    await on_text(msg)
+
+
+def test_reply_hides_url_credentials_and_truncates_error() -> None:
+    err = "fatal: https://user:pass@example.com/r.git " + "x" * 1000
+    text = reply_text(Result(note_rel="a.md", state=State.NOTED, error=err), None)
+    assert "user:pass" not in text
+    assert len(text) < 500
+
+
+def test_config_repr_hides_secrets() -> None:
+    cfg = Config(
+        tg_token="tok-secret",
+        allowed_chat_ids=frozenset({1}),
+        vault_path=Path("/v"),
+        db_path=Path("/d"),
+        openai_api_key="sk-secret",
+    )
+    assert "secret" not in repr(cfg)

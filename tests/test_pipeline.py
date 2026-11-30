@@ -6,7 +6,7 @@ import pytest
 
 from tgobsidian.config import Config
 from tgobsidian.index import VaultIndex
-from tgobsidian.pipeline import Pipeline
+from tgobsidian.pipeline import Pipeline, Result
 from tgobsidian.store import State, Store
 from tgobsidian.vaultgit import GitError, InvariantViolation, PushFailed, VaultGit
 
@@ -401,3 +401,46 @@ def test_message_arriving_while_halted_is_reported_as_halted(
     pipe.submit_text(1, 101, "вторая")
     assert pipe.drive(1, 100).halted is True
     assert pipe.drive(1, 101).halted is True
+
+
+def test_resume_all_clears_halt_once_divergence_is_resolved(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg, store, index, git = env
+    pipe = Pipeline(cfg, store, index, git)
+
+    def diverged() -> None:
+        raise InvariantViolation("истории разошлись")
+
+    monkeypatch.setattr(git, "fetch_and_fast_forward", diverged)
+    pipe.submit_text(1, 100, "первая")
+    assert pipe.drive(1, 100).halted is True
+
+    # Расхождение всё ещё есть: проход снова останавливается, ничего не теряется.
+    assert pipe.resume_all()[0].halted is True
+
+    monkeypatch.undo()
+    results = pipe.resume_all()
+    assert [r.state for r in results] == [State.COMMITTED]
+    msg = store.get(1, 100)
+    assert msg is not None
+    assert msg.state is State.COMMITTED
+
+
+def test_resume_all_continues_past_a_message_that_raises(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg, store, index, git = env
+    pipe = Pipeline(cfg, store, index, git)
+    pipe.submit_text(1, 100, "первая")
+    pipe.submit_text(1, 101, "вторая")
+    real_drive = pipe.drive
+
+    def drive(chat_id: int, message_id: int) -> Result:
+        if message_id == 100:
+            raise RuntimeError("poison")
+        return real_drive(chat_id, message_id)
+
+    monkeypatch.setattr(pipe, "drive", drive)
+    results = pipe.resume_all()
+    assert [r.state for r in results] == [State.COMMITTED]

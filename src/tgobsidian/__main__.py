@@ -10,7 +10,7 @@ from .bot import run
 from .config import load_config
 from .index import VaultIndex
 from .pipeline import Pipeline
-from .store import Store
+from .store import State, Store
 from .vaultgit import VaultGit
 
 
@@ -46,9 +46,9 @@ def main() -> None:
     )
     pipeline = Pipeline(cfg, store, index, git)
 
-    recovered = pipeline.resume_all()
+    recovered = sum(r.state is State.COMMITTED for r in pipeline.resume_all())
     if recovered:
-        log.info("восстановлено незавершённых сообщений: %d", len(recovered))
+        log.info("восстановлено незавершённых сообщений: %d", recovered)
 
     try:
         asyncio.run(run(cfg, pipeline))

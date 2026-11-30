@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 
@@ -13,11 +13,11 @@ class ConfigError(RuntimeError):
 
 @dataclass(frozen=True)
 class Config:
-    tg_token: str
+    tg_token: str = field(repr=False)
     allowed_chat_ids: frozenset[int]
     vault_path: Path
     db_path: Path
-    openai_api_key: str | None = None
+    openai_api_key: str | None = field(default=None, repr=False)
     inbox_dir: str = "Inbox"
     concepts_dir: str = "Concepts"
     maps_dir: str = "Maps"

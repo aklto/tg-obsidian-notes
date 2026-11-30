@@ -27,9 +27,10 @@ COMMITTED ставится только после того, как коммит
 Расхождение истории (``InvariantViolation``) останавливает конвейер: пуши в этом
 процессе прекращаются, а сообщение остаётся в NOTED с записанной ошибкой. FAILED было
 бы разрушительно: он не входит в ``pending()``, и после разбора расхождения человеком
-заметка никогда бы не доехала. Так после перезапуска, когда расхождение устранено,
-``resume_all`` коммитит её без особой обработки. Любая другая ошибка git,
-включая ``PushFailed``, поправима: сообщение остаётся в NOTED, счётчик попыток растёт.
+заметка никогда бы не доехала. Так после устранения расхождения ``resume_all`` (он
+сбрасывает остановку, перезапуск не нужен) коммитит её без особой обработки.
+Любая другая ошибка git, включая ``PushFailed``, поправима: сообщение остаётся в
+NOTED, счётчик попыток растёт.
 
 Параллельный ``drive`` одного сообщения исключён устройством Store: соединение sqlite
 привязано к потоку, а бот работает в одном процессе. Дубль заметки от повторного вызова
@@ -39,6 +40,7 @@ COMMITTED ставится только после того, как коммит
 from __future__ import annotations
 
 import hashlib
+import logging
 import re
 from dataclasses import dataclass
 from datetime import datetime
@@ -56,6 +58,8 @@ from .notes import (
 )
 from .store import Message, State, Store
 from .vaultgit import GitError, InvariantViolation, VaultGit
+
+log = logging.getLogger(__name__)
 
 _LINKS_SECTION = re.compile(r"\n## Связанное\n((?:- \[\[.+?\]\]\n?)+)\Z")
 _LINK_LINE = re.compile(r"^- \[\[(.+?)\]\]$", re.MULTILINE)
@@ -100,7 +104,21 @@ class Pipeline:
         )
 
     def resume_all(self) -> list[Result]:
-        return [self.drive(m.chat_id, m.message_id) for m in self._store.pending()]
+        """Периодический проход. Останов сбрасывается: расхождение мог разобрать человек.
+
+        Если оно на месте, первое же сообщение снова поднимет ``_halted``, и git не
+        будут дёргать на каждое следующее. Исключение одного сообщения не мешает остальным.
+        """
+        self._halted = False
+        results: list[Result] = []
+        for m in self._store.pending():
+            try:
+                results.append(self.drive(m.chat_id, m.message_id))
+            except Exception:
+                log.exception(
+                    "не удалось обработать сообщение (%s, %s)", m.chat_id, m.message_id
+                )
+        return results
 
     def obsidian_uri(self, note_rel: str) -> str:
         vault = quote(self._cfg.vault_path.name, safe="")

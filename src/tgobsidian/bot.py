@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import re
 from collections.abc import Callable
 
 from aiogram import Bot, Dispatcher, F
@@ -33,9 +34,21 @@ log = logging.getLogger(__name__)
 
 RESUME_INTERVAL_S = 60
 
+# Фаза 2 добавляет голосовые: эту строку нужно менять вместе с обработчиком.
 UNSUPPORTED_REPLY = (
-    "Этот тип сообщения пока не поддержан: принимаю текст и голосовые. Заметка не создана."
+    "Этот тип сообщения пока не поддержан: принимаю только текст. Заметка не создана."
 )
+
+INTERNAL_ERROR_REPLY = "Внутренняя ошибка: заметка может быть не сохранена, отправь ещё раз"
+
+_ERROR_LIMIT = 300
+_URL_CREDENTIALS = re.compile(r"(://)[^/\s@]+@")
+
+
+def _safe_error(error: str | None) -> str:
+    """Текст ошибки git может содержать URL с учётными данными: прячем и обрезаем."""
+    text = _URL_CREDENTIALS.sub(r"\1[скрыто]@", error or "")
+    return text if len(text) <= _ERROR_LIMIT else text[:_ERROR_LIMIT] + "…"
 
 
 def is_allowed(cfg: Config, chat_id: int) -> bool:
@@ -47,7 +60,7 @@ def reply_text(result: Result, uri: str | None) -> str:
         return (
             "Синхронизация остановлена: истории git разошлись, сам я это не "
             "развожу. Заметка не потеряна и уедет сразу после того, как ты "
-            f"разберёшься с расхождением. Подробности: {result.error}"
+            f"разберёшься с расхождением. Подробности: {_safe_error(result.error)}"
         )
     if result.state is State.COMMITTED:
         lines = [f"Заметка сохранена: {result.note_rel}"]
@@ -59,9 +72,9 @@ def reply_text(result: Result, uri: str | None) -> str:
     if result.state is State.NOTED:
         return (
             f"Заметка сохранена локально: {result.note_rel}\n"
-            f"Синк отложен, повторю позже. Причина: {result.error}"
+            f"Синк отложен, повторю позже. Причина: {_safe_error(result.error)}"
         )
-    return f"Не получилось: {result.error}"
+    return f"Не получилось: {_safe_error(result.error)}"
 
 
 def build_dispatcher(cfg: Config, pipeline: Pipeline) -> Dispatcher:
@@ -72,16 +85,26 @@ def build_dispatcher(cfg: Config, pipeline: Pipeline) -> Dispatcher:
         if not is_allowed(cfg, message.chat.id):
             log.warning("отклонён чат %s", message.chat.id)
             return
-        origin = message.forward_origin
-        pipeline.submit_text(
-            message.chat.id,
-            message.message_id,
-            message.text or "",
-            forwarded_from=origin.type if origin is not None else None,
-        )
-        result = pipeline.drive(message.chat.id, message.message_id)
-        uri = pipeline.obsidian_uri(result.note_rel) if result.note_rel else None
-        await message.answer(reply_text(result, uri))
+        try:
+            origin = message.forward_origin
+            pipeline.submit_text(
+                message.chat.id,
+                message.message_id,
+                message.text or "",
+                forwarded_from=origin.type if origin is not None else None,
+            )
+            result = pipeline.drive(message.chat.id, message.message_id)
+            uri = pipeline.obsidian_uri(result.note_rel) if result.note_rel else None
+            reply = reply_text(result, uri).replace(cfg.tg_token, "[token]")
+            await message.answer(reply)
+        except Exception:
+            # aiogram подтверждает обновление и после исключения: без ответа
+            # потерянное сообщение осталось бы незамеченным.
+            log.exception("ошибка при обработке сообщения")
+            try:
+                await message.answer(INTERNAL_ERROR_REPLY)
+            except Exception:
+                log.exception("не удалось отправить ответ об ошибке")
 
     @dp.message()
     async def on_other(message: TgMessage) -> None:
@@ -98,12 +121,13 @@ async def resume_loop(resume: Callable[[], list[Result]], interval_s: float) -> 
     while True:
         await asyncio.sleep(interval_s)
         try:
-            recovered = resume()
+            results = resume()
         except Exception:
             log.exception("периодическое восстановление не удалось, продолжаю")
         else:
-            if recovered:
-                log.info("восстановлено незавершённых сообщений: %d", len(recovered))
+            done = sum(r.state is State.COMMITTED for r in results)
+            if done:
+                log.info("восстановлено незавершённых сообщений: %d", done)
 
 
 async def run(cfg: Config, pipeline: Pipeline) -> None:
@@ -111,9 +135,11 @@ async def run(cfg: Config, pipeline: Pipeline) -> None:
     dp = build_dispatcher(cfg, pipeline)
     resumer = asyncio.create_task(resume_loop(pipeline.resume_all, RESUME_INTERVAL_S))
     try:
-        await dp.start_polling(bot)
+        try:
+            await dp.start_polling(bot)
+        finally:
+            resumer.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await resumer
     finally:
-        resumer.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await resumer
         await bot.session.close()

@@ -1,0 +1,258 @@
+"""Машина состояний: сообщение идёт от «получено» до «закоммичено».
+
+Не знает ничего про Telegram: на входе идентификаторы и текст, на выходе ``Result``.
+
+    RECEIVED -> TRANSCRIBED -> ENRICHED -> NOTED -> COMMITTED
+                                              \\-> FAILED
+
+В этой фазе сообщение из RECEIVED сразу переходит в NOTED: распознавание и обогащение
+появятся позже и встанут в промежуток, не меняя остального.
+
+Каждый переход записывается в Store до начала следующего шага, поэтому процесс,
+убитый в любой точке, на старте берёт ``Store.pending()`` и продолжает с последнего
+достигнутого состояния. Окна между шагами устроены так:
+
+* до записи файла — состояние прежнее, повтор просто пишет заметку;
+* файл записан, NOTED ещё нет — повтор находит свою заметку по ``tg_chat_id`` и
+  ``tg_message_id`` во frontmatter и усыновляет её, второй файл не появляется;
+* NOTED, коммита нет — повтор коммитит тот же файл;
+* коммит сделан, пуша нет — ``commit_paths`` ничего не находит в индексе и возвращает
+  текущий SHA, повторяется только пуш;
+* пуш прошёл, COMMITTED ещё нет — то же самое, пуш без изменений.
+
+COMMITTED ставится только после того, как коммит и пуш вернулись без ошибки, а они
+невозможны без существующего файла. Заметка, пропавшая с диска в состоянии NOTED,
+переводит сообщение в FAILED: молча писать её заново значило бы рисковать дублем.
+
+Расхождение истории (``InvariantViolation``) останавливает конвейер: сообщение
+получает FAILED, остальные пуши прекращаются до перезапуска. Любая другая ошибка git,
+включая ``PushFailed``, поправима: сообщение остаётся в NOTED, счётчик попыток растёт.
+
+Параллельный ``drive`` одного сообщения исключён устройством Store: соединение sqlite
+привязано к потоку, а бот работает в одном процессе. Дубль заметки от повторного вызова
+после сбоя исключает усыновление, а не замок.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from urllib.parse import quote
+
+from .config import Config
+from .index import VaultIndex
+from .notes import (
+    NoteContent,
+    note_filename,
+    render_note,
+    title_from_transcript,
+    write_note,
+)
+from .store import Message, State, Store
+from .vaultgit import GitError, InvariantViolation, VaultGit
+
+_LINK_LINE = re.compile(r"^- \[\[(.+?)\]\]$", re.MULTILINE)
+
+
+@dataclass(frozen=True)
+class Result:
+    note_rel: str | None
+    state: State
+    links: tuple[str, ...] = ()
+    error: str | None = None
+
+
+class Pipeline:
+    def __init__(
+        self,
+        cfg: Config,
+        store: Store,
+        index: VaultIndex,
+        git: VaultGit,
+        asr: object | None = None,
+    ) -> None:
+        self._cfg = cfg
+        self._store = store
+        self._index = index
+        self._git = git
+        self._asr = asr
+        self._halted = False
+
+    def submit_text(
+        self,
+        chat_id: int,
+        message_id: int,
+        text: str,
+        *,
+        forwarded_from: str | None = None,
+    ) -> bool:
+        """False — сообщение уже принято ранее, повторной заметки не будет.
+
+        ``forwarded_from`` принят, но не сохраняется: в Store для него нет колонки.
+        """
+        return self._store.add_message(chat_id, message_id, transcript=text)
+
+    def resume_all(self) -> list[Result]:
+        return [self.drive(m.chat_id, m.message_id) for m in self._store.pending()]
+
+    def obsidian_uri(self, note_rel: str) -> str:
+        vault = quote(self._cfg.vault_path.name, safe="")
+        file_ = quote(note_rel, safe="")
+        return f"obsidian://open?vault={vault}&file={file_}"
+
+    def drive(self, chat_id: int, message_id: int) -> Result:
+        msg = self._store.get(chat_id, message_id)
+        if msg is None:
+            return Result(note_rel=None, state=State.FAILED, error="сообщение неизвестно")
+        if self._halted and msg.state not in (State.COMMITTED, State.FAILED):
+            return Result(
+                note_rel=msg.note_path,
+                state=msg.state,
+                error="пуши остановлены до разбора нарушения инварианта",
+            )
+
+        links: tuple[str, ...] = ()
+        if msg.state in (State.RECEIVED, State.TRANSCRIBED, State.ENRICHED):
+            if not msg.transcript:
+                return self._fail(msg, "нет транскрипта")
+            try:
+                msg, links = self._write(msg)
+            except OSError as exc:
+                return self._retry_later(msg, f"не удалось записать заметку: {exc}")
+        elif msg.state is State.NOTED:
+            links = self._links_in(msg.note_path)
+
+        if msg.state is State.NOTED:
+            msg = self._commit_and_push(msg)
+
+        return Result(
+            note_rel=msg.note_path,
+            state=msg.state,
+            links=links,
+            error=msg.last_error,
+        )
+
+    def _fail(self, msg: Message, reason: str) -> Result:
+        self._store.set_state(msg.chat_id, msg.message_id, State.FAILED, last_error=reason)
+        return Result(note_rel=msg.note_path, state=State.FAILED, error=reason)
+
+    def _retry_later(self, msg: Message, reason: str) -> Result:
+        self._store.set_state(
+            msg.chat_id,
+            msg.message_id,
+            msg.state,
+            last_error=reason,
+            attempts=msg.attempts + 1,
+        )
+        return Result(note_rel=msg.note_path, state=msg.state, error=reason)
+
+    def _links_in(self, note_rel: str | None) -> tuple[str, ...]:
+        if note_rel is None:
+            return ()
+        path = self._cfg.vault_path / note_rel
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError:
+            return ()
+        return tuple(_LINK_LINE.findall(text))
+
+    def _find_own_note(self, stem: str, msg: Message) -> Path | None:
+        """Заметка этого сообщения, записанная до сбоя, но не отмеченная в Store."""
+        directory = self._cfg.vault_path / self._cfg.inbox_dir
+        marks = (f"tg_chat_id: {msg.chat_id}\n", f"tg_message_id: {msg.message_id}\n")
+        for candidate in sorted(directory.glob(f"{stem}*.md")):
+            try:
+                text = candidate.read_text(encoding="utf-8")
+            except OSError:
+                continue
+            if all(mark in text for mark in marks):
+                return candidate
+        return None
+
+    def _write(self, msg: Message) -> tuple[Message, tuple[str, ...]]:
+        transcript = msg.transcript or ""
+        # Время берётся из строки приёма, а не из часов: у повтора то же имя файла.
+        created = datetime.fromisoformat(msg.received_at).astimezone()
+        title = title_from_transcript(transcript)
+        filename = note_filename(created, title)
+
+        existing = self._find_own_note(filename.removesuffix(".md"), msg)
+        if existing is not None:
+            rel = str(existing.relative_to(self._cfg.vault_path))
+            digest = _sha256(existing)
+            links = self._links_in(rel)
+        else:
+            self._index.rebuild()
+            mentions = self._index.find_mentions(transcript, limit=self._cfg.max_links_per_note)
+            known, _unknown = self._index.validate_links(mentions)
+            links = tuple(known[: self._cfg.max_links_per_note])
+            content = NoteContent(
+                title=title,
+                body=transcript,
+                created=created,
+                tg_chat_id=msg.chat_id,
+                tg_message_id=msg.message_id,
+                lang="ru",
+                links=links,
+                asr=None,
+            )
+            path, digest = write_note(
+                self._cfg.vault_path, self._cfg.inbox_dir, filename, render_note(content)
+            )
+            rel = str(path.relative_to(self._cfg.vault_path))
+
+        self._store.set_state(
+            msg.chat_id,
+            msg.message_id,
+            State.NOTED,
+            note_path=rel,
+            note_hash=digest,
+            last_error=None,
+        )
+        updated = self._store.get(msg.chat_id, msg.message_id)
+        if updated is None:
+            raise LookupError(f"сообщение ({msg.chat_id}, {msg.message_id}) пропало из Store")
+        return updated, links
+
+    def _commit_and_push(self, msg: Message) -> Message:
+        rel = msg.note_path
+        if rel is None or not (self._cfg.vault_path / rel).is_file():
+            self._fail(msg, f"заметка не найдена на диске: {rel}")
+            return self._reload(msg)
+
+        # InvariantViolation и PushFailed — подклассы GitError, поэтому порядок важен:
+        # первым идёт остановка, вторым — общий повтор.
+        try:
+            self._git.fetch_and_fast_forward()
+            self._git.commit_paths([rel], f"Add note: {rel}")
+            self._git.push()
+        except InvariantViolation as exc:
+            self._halted = True
+            self._store.set_state(
+                msg.chat_id, msg.message_id, State.FAILED, last_error=str(exc)
+            )
+        except GitError as exc:
+            self._store.set_state(
+                msg.chat_id,
+                msg.message_id,
+                State.NOTED,
+                last_error=str(exc),
+                attempts=msg.attempts + 1,
+            )
+        else:
+            self._store.set_state(msg.chat_id, msg.message_id, State.COMMITTED, last_error=None)
+        return self._reload(msg)
+
+    def _reload(self, msg: Message) -> Message:
+        updated = self._store.get(msg.chat_id, msg.message_id)
+        if updated is None:
+            raise LookupError(f"сообщение ({msg.chat_id}, {msg.message_id}) пропало из Store")
+        return updated
+
+
+def _sha256(path: Path) -> str:
+    import hashlib
+
+    return hashlib.sha256(path.read_bytes()).hexdigest()

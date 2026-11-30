@@ -1,0 +1,285 @@
+import subprocess
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+
+from tgobsidian.config import Config
+from tgobsidian.index import VaultIndex
+from tgobsidian.pipeline import Pipeline
+from tgobsidian.store import State, Store
+from tgobsidian.vaultgit import GitError, InvariantViolation, PushFailed, VaultGit
+
+Env = tuple[Config, Store, VaultIndex, VaultGit]
+
+
+@pytest.fixture()
+def env(tmp_path: Path) -> Iterator[Env]:
+    origin = tmp_path / "origin.git"
+    subprocess.run(
+        ["git", "init", "--bare", "-b", "main", str(origin)], check=True, capture_output=True
+    )
+    vault = tmp_path / "vault"
+    subprocess.run(["git", "clone", str(origin), str(vault)], check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Owner"], cwd=vault, check=True)
+    subprocess.run(["git", "config", "user.email", "o@e.com"], cwd=vault, check=True)
+    subprocess.run(["git", "checkout", "-q", "-B", "main"], cwd=vault, check=True)
+    (vault / "Inbox").mkdir()
+    (vault / "Inbox" / "Docker.md").write_text(
+        "---\naliases: [докер]\n---\nx", encoding="utf-8"
+    )
+    subprocess.run(["git", "add", "-A"], cwd=vault, check=True)
+    subprocess.run(["git", "commit", "-m", "seed"], cwd=vault, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "push", "-u", "origin", "main"], cwd=vault, check=True, capture_output=True
+    )
+
+    cfg = Config(
+        tg_token="t",
+        allowed_chat_ids=frozenset({1}),
+        vault_path=vault,
+        db_path=tmp_path / "state.db",
+    )
+    store = Store(cfg.db_path)
+    store.init_schema()
+    index = VaultIndex(vault)
+    index.rebuild()
+    git = VaultGit(vault, author_name=cfg.git_author_name, author_email=cfg.git_author_email)
+    yield cfg, store, index, git
+    store.close()
+
+
+def _new_notes(cfg: Config) -> list[Path]:
+    return [p for p in (cfg.vault_path / "Inbox").iterdir() if p.name != "Docker.md"]
+
+
+def test_text_message_becomes_committed_note(env: Env) -> None:
+    cfg, store, index, git = env
+    pipe = Pipeline(cfg, store, index, git)
+    assert pipe.submit_text(1, 100, "Надо развернуть на докере новый сервис.") is True
+    result = pipe.drive(1, 100)
+
+    assert result.state is State.COMMITTED
+    assert result.note_rel is not None
+    note = cfg.vault_path / result.note_rel
+    assert note.exists()
+    text = note.read_text(encoding="utf-8")
+    assert "Надо развернуть на докере новый сервис." in text
+    assert "- [[Docker]]" in text
+    assert result.links == ("Docker",)
+
+
+def test_note_lands_in_inbox_only(env: Env) -> None:
+    cfg, store, index, git = env
+    pipe = Pipeline(cfg, store, index, git)
+    pipe.submit_text(1, 100, "текст")
+    result = pipe.drive(1, 100)
+    assert result.note_rel is not None
+    assert result.note_rel.startswith("Inbox/")
+
+
+def test_commit_touches_only_the_new_file(env: Env) -> None:
+    cfg, store, index, git = env
+    pipe = Pipeline(cfg, store, index, git)
+    pipe.submit_text(1, 100, "текст про докер")
+    pipe.drive(1, 100)
+    changed = subprocess.run(
+        ["git", "show", "--name-only", "--format=", "HEAD"],
+        cwd=cfg.vault_path,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.splitlines()
+    assert len(changed) == 1
+    assert changed[0].startswith("Inbox/")
+
+
+def test_duplicate_submit_creates_one_note(env: Env) -> None:
+    cfg, store, index, git = env
+    pipe = Pipeline(cfg, store, index, git)
+    assert pipe.submit_text(1, 100, "текст") is True
+    assert pipe.submit_text(1, 100, "текст") is False
+    pipe.drive(1, 100)
+    pipe.drive(1, 100)
+    assert len(_new_notes(cfg)) == 1
+
+
+def test_links_respect_budget(env: Env) -> None:
+    cfg, store, index, git = env
+    for name in ["A", "B", "C", "D", "E", "F", "G"]:
+        (cfg.vault_path / "Inbox" / f"{name}.md").write_text("x", encoding="utf-8")
+    index.rebuild()
+    pipe = Pipeline(cfg, store, index, git)
+    pipe.submit_text(1, 100, "A B C D E F G")
+    result = pipe.drive(1, 100)
+    assert 0 < len(result.links) <= cfg.max_links_per_note
+
+
+def test_push_failure_keeps_note_and_stays_noted(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg, store, index, git = env
+    pipe = Pipeline(cfg, store, index, git)
+
+    def boom() -> None:
+        raise PushFailed("network down")
+
+    monkeypatch.setattr(git, "push", boom)
+    pipe.submit_text(1, 100, "текст")
+    result = pipe.drive(1, 100)
+
+    assert result.state is State.NOTED
+    assert result.error is not None
+    assert result.note_rel is not None
+    assert (cfg.vault_path / result.note_rel).exists()
+    msg = store.get(1, 100)
+    assert msg is not None
+    assert msg.last_error is not None
+    assert msg.attempts == 1
+
+
+def test_resume_finishes_work_after_crash(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg, store, index, git = env
+    pipe = Pipeline(cfg, store, index, git)
+
+    def boom() -> None:
+        raise PushFailed("network down")
+
+    monkeypatch.setattr(git, "push", boom)
+    pipe.submit_text(1, 100, "текст")
+    pipe.drive(1, 100)
+    msg = store.get(1, 100)
+    assert msg is not None
+    assert msg.state is State.NOTED
+
+    monkeypatch.undo()
+    fresh = Pipeline(cfg, store, index, git)
+    results = fresh.resume_all()
+    assert [r.state for r in results] == [State.COMMITTED]
+
+    assert len(_new_notes(cfg)) == 1
+    msg = store.get(1, 100)
+    assert msg is not None
+    assert msg.last_error is None
+    local = git.current_sha()
+    remote = subprocess.run(
+        ["git", "rev-parse", "origin/main"],
+        cwd=cfg.vault_path,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    assert local == remote
+
+
+def test_resume_is_noop_when_nothing_pending(env: Env) -> None:
+    cfg, store, index, git = env
+    pipe = Pipeline(cfg, store, index, git)
+    pipe.submit_text(1, 100, "текст")
+    pipe.drive(1, 100)
+    assert pipe.resume_all() == []
+
+
+def test_obsidian_uri_encodes_path(env: Env) -> None:
+    cfg, store, index, git = env
+    pipe = Pipeline(cfg, store, index, git)
+    uri = pipe.obsidian_uri("Inbox/2026-11-30 1842 test.md")
+    assert uri.startswith("obsidian://open?vault=")
+    assert "%20" in uri
+    assert " " not in uri
+
+
+def test_plain_git_error_is_retryable_not_a_halt(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg, store, index, git = env
+    pipe = Pipeline(cfg, store, index, git)
+    real_fetch = git.fetch_and_fast_forward
+
+    def flaky() -> None:
+        raise GitError("index.lock exists")
+
+    monkeypatch.setattr(git, "fetch_and_fast_forward", flaky)
+    pipe.submit_text(1, 100, "первая")
+    pipe.submit_text(1, 101, "вторая")
+    first = pipe.drive(1, 100)
+    assert first.state is State.NOTED
+    assert first.error is not None
+
+    monkeypatch.setattr(git, "fetch_and_fast_forward", real_fetch)
+    assert pipe.drive(1, 100).state is State.COMMITTED
+    assert pipe.drive(1, 101).state is State.COMMITTED
+
+
+def test_diverged_history_halts_and_fails_message(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg, store, index, git = env
+    pipe = Pipeline(cfg, store, index, git)
+
+    def diverged() -> None:
+        raise InvariantViolation("истории разошлись")
+
+    monkeypatch.setattr(git, "fetch_and_fast_forward", diverged)
+    pipe.submit_text(1, 100, "первая")
+    pipe.submit_text(1, 101, "вторая")
+    result = pipe.drive(1, 100)
+    assert result.state is State.FAILED
+    assert result.error is not None
+
+    monkeypatch.undo()
+    other = pipe.drive(1, 101)
+    assert other.state is State.RECEIVED
+    assert other.error is not None
+    log = subprocess.run(
+        ["git", "log", "--format=%s"],
+        cwd=cfg.vault_path,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.split("\n")
+    assert not any(line.startswith("Add note") for line in log)
+
+
+def test_crash_after_file_written_before_noted_does_not_duplicate(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg, store, index, git = env
+    pipe = Pipeline(cfg, store, index, git)
+    pipe.submit_text(1, 100, "текст про докер")
+
+    real_set_state = store.set_state
+
+    def die_on_noted(chat_id: int, message_id: int, state: State, **updates: object) -> None:
+        if state is State.NOTED:
+            raise RuntimeError("process killed")
+        real_set_state(chat_id, message_id, state, **updates)
+
+    monkeypatch.setattr(store, "set_state", die_on_noted)
+    with pytest.raises(RuntimeError):
+        pipe.drive(1, 100)
+    assert len(_new_notes(cfg)) == 1
+    msg = store.get(1, 100)
+    assert msg is not None
+    assert msg.state is State.RECEIVED
+
+    monkeypatch.undo()
+    results = Pipeline(cfg, store, index, git).resume_all()
+    assert [r.state for r in results] == [State.COMMITTED]
+    assert len(_new_notes(cfg)) == 1
+
+
+def test_noted_with_missing_file_fails_instead_of_claiming_commit(env: Env) -> None:
+    cfg, store, index, git = env
+    store.add_message(1, 100, transcript="текст")
+    store.set_state(1, 100, State.NOTED, note_path="Inbox/ghost.md", note_hash="x")
+    result = Pipeline(cfg, store, index, git).drive(1, 100)
+    assert result.state is State.FAILED
+    assert result.error is not None
+
+
+def test_drive_unknown_message_does_not_touch_store(env: Env) -> None:
+    cfg, store, index, git = env
+    result = Pipeline(cfg, store, index, git).drive(1, 999)
+    assert result.state is State.FAILED
+    assert store.get(1, 999) is None

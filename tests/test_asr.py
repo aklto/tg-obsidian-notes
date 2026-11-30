@@ -170,10 +170,41 @@ def test_file_handle_is_closed_when_provider_raises(tmp_path: Path):
     assert client.transcriptions.calls[0]["file"].closed
 
 
-def test_response_without_text_is_empty_error(tmp_path: Path):
+def test_response_without_text_is_asrerror(tmp_path: Path):
     wav = make_tone(tmp_path / "a.wav", 2)
-    with pytest.raises(AsrError, match="пуст"):
+    with pytest.raises(AsrError):
         OpenAiAsr("key", client=FakeClient([object()])).transcribe(wav)
+
+
+def test_non_string_text_is_asrerror(tmp_path: Path):
+    wav = make_tone(tmp_path / "a.wav", 2)
+    with pytest.raises(AsrError):
+        OpenAiAsr("key", client=FakeClient([Resp(123)])).transcribe(wav)  # type: ignore[arg-type]
+
+
+def test_blank_middle_chunk_gets_visible_marker_in_place(tmp_path: Path):
+    wav = make_tone(tmp_path / "a.wav", 25)
+    client = FakeClient([Resp("a"), Resp("   "), Resp("c")])
+    out = OpenAiAsr("key", client=client, chunk_s=10).transcribe(wav)
+    assert out.text.startswith("a [фрагмент 2/3 (0:08–0:18): речь не распознана]")
+    assert out.text.endswith(" c")
+
+
+def test_all_chunks_blank_raises(tmp_path: Path):
+    wav = make_tone(tmp_path / "a.wav", 25)
+    client = FakeClient([Resp(" "), Resp(""), Resp("  ")])
+    with pytest.raises(AsrError, match="пуст"):
+        OpenAiAsr("key", client=client, chunk_s=10).transcribe(wav)
+
+
+def test_deadline_exceeded_between_chunks(tmp_path: Path):
+    wav = make_tone(tmp_path / "a.wav", 25)
+    client = FakeClient([Resp("a"), Resp("b"), Resp("c")])
+    asr = OpenAiAsr("key", client=client, chunk_s=10, deadline_s=0.0)
+    with pytest.raises(AsrError, match="срок"):
+        asr.transcribe(wav)
+    assert len(client.transcriptions.calls) == 1
+    assert wav.exists()
 
 
 def test_language_reported_in_transcript(tmp_path: Path):

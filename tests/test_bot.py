@@ -317,3 +317,17 @@ async def test_secret_in_note_path_is_masked_in_final_reply() -> None:
     msg = _fake_message(1, "привет")
     await on_text(msg)
     assert CFG.tg_token not in msg.answer.await_args.args[0]
+
+
+def test_reply_text_masks_secrets_in_path_and_links_by_itself() -> None:
+    text = reply_text(
+        Result(
+            note_rel=f"Inbox/{CFG.tg_token}.md",
+            state=State.COMMITTED,
+            links=("note-sk-live-key",),
+        ),
+        f"obsidian://open?file={CFG.tg_token}",
+        (CFG.tg_token, "sk-live-key"),
+    )
+    assert CFG.tg_token not in text
+    assert "sk-live-key" not in text

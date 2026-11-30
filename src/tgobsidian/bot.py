@@ -68,6 +68,11 @@ def is_allowed(cfg: Config, chat_id: int) -> bool:
 
 
 def reply_text(result: Result, uri: str | None, secrets: Iterable[str] = ()) -> str:
+    """Текст ответа; известные секреты вырезаются из всей строки, а не из части."""
+    return _redact(_compose(result, uri, secrets), secrets)
+
+
+def _compose(result: Result, uri: str | None, secrets: Iterable[str]) -> str:
     if result.halted:
         return (
             "Синхронизация остановлена: истории git разошлись, сам я это не "
@@ -124,7 +129,7 @@ def build_dispatcher(cfg: Config, pipeline: Pipeline) -> Dispatcher:
                 uri = pipeline.obsidian_uri(result.note_rel)
             except Exception:
                 log.exception("не удалось собрать ссылку obsidian://, отвечаю без неё")
-        reply = _redact(reply_text(result, uri, secrets), secrets)
+        reply = reply_text(result, uri, secrets)
         try:
             await message.answer(reply)
         except Exception:

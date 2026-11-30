@@ -25,6 +25,10 @@ select = ["E", "F", "W", "I", "N", "UP", "B", "C4", "SIM", "RET", "PTH", "RUF"]
 "src/tgobsidian/notes.py" = ["RUF001"]
 # В index.py кириллица в регулярках и в нормализации — по той же причине.
 "src/tgobsidian/index.py" = ["RUF001"]
+# В vaultgit.py русский текст в докстринге, комментарии и сообщениях об ошибках содержит
+# буквы, визуально неотличимые от латинских. Имена исключений InvariantViolation и
+# PushFailed зафиксированы контрактом с Task 6, суффикс Error к ним не добавляем.
+"src/tgobsidian/vaultgit.py" = ["RUF001", "RUF002", "RUF003", "N818"]
 
 [tool.mypy]
 python_version = "3.13"

@@ -24,8 +24,11 @@ COMMITTED ставится только после того, как коммит
 невозможны без существующего файла. Заметка, пропавшая с диска в состоянии NOTED,
 переводит сообщение в FAILED: молча писать её заново значило бы рисковать дублем.
 
-Расхождение истории (``InvariantViolation``) останавливает конвейер: сообщение
-получает FAILED, остальные пуши прекращаются до перезапуска. Любая другая ошибка git,
+Расхождение истории (``InvariantViolation``) останавливает конвейер: пуши в этом
+процессе прекращаются, а сообщение остаётся в NOTED с записанной ошибкой. FAILED было
+бы разрушительно: он не входит в ``pending()``, и после разбора расхождения человеком
+заметка никогда бы не доехала. Так после перезапуска, когда расхождение устранено,
+``resume_all`` коммитит её без особой обработки. Любая другая ошибка git,
 включая ``PushFailed``, поправима: сообщение остаётся в NOTED, счётчик попыток растёт.
 
 Параллельный ``drive`` одного сообщения исключён устройством Store: соединение sqlite
@@ -35,6 +38,7 @@ COMMITTED ставится только после того, как коммит
 
 from __future__ import annotations
 
+import hashlib
 import re
 from dataclasses import dataclass
 from datetime import datetime
@@ -53,6 +57,7 @@ from .notes import (
 from .store import Message, State, Store
 from .vaultgit import GitError, InvariantViolation, VaultGit
 
+_LINKS_SECTION = re.compile(r"\n## Связанное\n((?:- \[\[.+?\]\]\n?)+)\Z")
 _LINK_LINE = re.compile(r"^- \[\[(.+?)\]\]$", re.MULTILINE)
 
 
@@ -88,11 +93,10 @@ class Pipeline:
         *,
         forwarded_from: str | None = None,
     ) -> bool:
-        """False — сообщение уже принято ранее, повторной заметки не будет.
-
-        ``forwarded_from`` принят, но не сохраняется: в Store для него нет колонки.
-        """
-        return self._store.add_message(chat_id, message_id, transcript=text)
+        """False — сообщение уже принято ранее, повторной заметки не будет."""
+        return self._store.add_message(
+            chat_id, message_id, transcript=text, forwarded_from=forwarded_from
+        )
 
     def resume_all(self) -> list[Result]:
         return [self.drive(m.chat_id, m.message_id) for m in self._store.pending()]
@@ -156,7 +160,8 @@ class Pipeline:
             text = path.read_text(encoding="utf-8")
         except OSError:
             return ()
-        return tuple(_LINK_LINE.findall(text))
+        section = _LINKS_SECTION.search(text)
+        return tuple(_LINK_LINE.findall(section.group(1))) if section else ()
 
     def _find_own_note(self, stem: str, msg: Message) -> Path | None:
         """Заметка этого сообщения, записанная до сбоя, но не отмеченная в Store."""
@@ -181,7 +186,7 @@ class Pipeline:
         existing = self._find_own_note(filename.removesuffix(".md"), msg)
         if existing is not None:
             rel = str(existing.relative_to(self._cfg.vault_path))
-            digest = _sha256(existing)
+            digest = hashlib.sha256(existing.read_bytes()).hexdigest()
             links = self._links_in(rel)
         else:
             self._index.rebuild()
@@ -197,6 +202,7 @@ class Pipeline:
                 lang="ru",
                 links=links,
                 asr=None,
+                forwarded_from=msg.forwarded_from,
             )
             path, digest = write_note(
                 self._cfg.vault_path, self._cfg.inbox_dir, filename, render_note(content)
@@ -211,10 +217,7 @@ class Pipeline:
             note_hash=digest,
             last_error=None,
         )
-        updated = self._store.get(msg.chat_id, msg.message_id)
-        if updated is None:
-            raise LookupError(f"сообщение ({msg.chat_id}, {msg.message_id}) пропало из Store")
-        return updated, links
+        return self._reload(msg), links
 
     def _commit_and_push(self, msg: Message) -> Message:
         rel = msg.note_path
@@ -231,7 +234,11 @@ class Pipeline:
         except InvariantViolation as exc:
             self._halted = True
             self._store.set_state(
-                msg.chat_id, msg.message_id, State.FAILED, last_error=str(exc)
+                msg.chat_id,
+                msg.message_id,
+                State.NOTED,
+                last_error=str(exc),
+                attempts=msg.attempts + 1,
             )
         except GitError as exc:
             self._store.set_state(
@@ -250,9 +257,3 @@ class Pipeline:
         if updated is None:
             raise LookupError(f"сообщение ({msg.chat_id}, {msg.message_id}) пропало из Store")
         return updated
-
-
-def _sha256(path: Path) -> str:
-    import hashlib
-
-    return hashlib.sha256(path.read_bytes()).hexdigest()

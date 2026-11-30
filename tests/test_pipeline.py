@@ -211,7 +211,7 @@ def test_plain_git_error_is_retryable_not_a_halt(
     assert pipe.drive(1, 101).state is State.COMMITTED
 
 
-def test_diverged_history_halts_and_fails_message(
+def test_diverged_history_halts_and_keeps_message_noted(
     env: Env, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     cfg, store, index, git = env
@@ -224,7 +224,7 @@ def test_diverged_history_halts_and_fails_message(
     pipe.submit_text(1, 100, "первая")
     pipe.submit_text(1, 101, "вторая")
     result = pipe.drive(1, 100)
-    assert result.state is State.FAILED
+    assert result.state is State.NOTED
     assert result.error is not None
 
     monkeypatch.undo()
@@ -241,12 +241,90 @@ def test_diverged_history_halts_and_fails_message(
     assert not any(line.startswith("Add note") for line in log)
 
 
+def test_halt_then_restart_commits_after_divergence_is_resolved(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg, store, index, git = env
+    pipe = Pipeline(cfg, store, index, git)
+
+    def diverged() -> None:
+        raise InvariantViolation("истории разошлись")
+
+    monkeypatch.setattr(git, "fetch_and_fast_forward", diverged)
+    pipe.submit_text(1, 100, "текст")
+    assert pipe.drive(1, 100).state is State.NOTED
+    assert [m.state for m in store.pending()] == [State.NOTED]
+
+    monkeypatch.undo()
+    results = Pipeline(cfg, store, index, git).resume_all()
+    assert [r.state for r in results] == [State.COMMITTED]
+    assert len(_new_notes(cfg)) == 1
+
+
+def test_restart_during_unresolved_divergence_loses_nothing(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg, store, index, git = env
+
+    def diverged() -> None:
+        raise InvariantViolation("истории разошлись")
+
+    monkeypatch.setattr(git, "fetch_and_fast_forward", diverged)
+    Pipeline(cfg, store, index, git).submit_text(1, 100, "текст")
+    for _ in range(3):
+        Pipeline(cfg, store, index, git).resume_all()
+    assert [m.state for m in store.pending()] == [State.NOTED]
+
+
+def test_forwarded_submit_records_origin_in_frontmatter(env: Env) -> None:
+    cfg, store, index, git = env
+    pipe = Pipeline(cfg, store, index, git)
+    pipe.submit_text(1, 100, "текст", forwarded_from="Иван Петров")
+    result = pipe.drive(1, 100)
+    assert result.note_rel is not None
+    text = (cfg.vault_path / result.note_rel).read_text(encoding="utf-8")
+    assert "forwarded_from: " in text
+    assert "Иван Петров" in text
+
+
+def test_plain_submit_has_no_forwarded_key(env: Env) -> None:
+    cfg, store, index, git = env
+    pipe = Pipeline(cfg, store, index, git)
+    pipe.submit_text(1, 100, "текст")
+    result = pipe.drive(1, 100)
+    assert result.note_rel is not None
+    text = (cfg.vault_path / result.note_rel).read_text(encoding="utf-8")
+    assert "forwarded_from" not in text
+
+
+def test_link_lookalike_in_transcript_is_not_reported_on_resume(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg, store, index, git = env
+    pipe = Pipeline(cfg, store, index, git)
+
+    def boom() -> None:
+        raise PushFailed("network down")
+
+    monkeypatch.setattr(git, "push", boom)
+    pipe.submit_text(1, 100, "list:\n- [[Phantom]]\nend")
+    pipe.drive(1, 100)
+    monkeypatch.undo()
+    result = Pipeline(cfg, store, index, git).resume_all()[0]
+    assert result.links == ()
+
+
 def test_crash_after_file_written_before_noted_does_not_duplicate(
     env: Env, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     cfg, store, index, git = env
     pipe = Pipeline(cfg, store, index, git)
     pipe.submit_text(1, 100, "текст про докер")
+    # Old receive time: the filename must come from the store, not from the clock.
+    store._conn.execute(
+        "UPDATE messages SET received_at=? WHERE chat_id=1 AND message_id=100",
+        ("2020-01-01T12:00:00+00:00",),
+    )
 
     real_set_state = store.set_state
 
@@ -258,7 +336,7 @@ def test_crash_after_file_written_before_noted_does_not_duplicate(
     monkeypatch.setattr(store, "set_state", die_on_noted)
     with pytest.raises(RuntimeError):
         pipe.drive(1, 100)
-    assert len(_new_notes(cfg)) == 1
+    assert [p.name[:10] for p in _new_notes(cfg)] == ["2020-01-01"]
     msg = store.get(1, 100)
     assert msg is not None
     assert msg.state is State.RECEIVED

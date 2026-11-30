@@ -34,6 +34,7 @@ CREATE TABLE IF NOT EXISTS messages (
   enrichment   TEXT,
   note_path    TEXT,
   note_hash    TEXT,
+  forwarded_from TEXT,  -- автор пересланного сообщения, если это форвард
   attempts     INTEGER NOT NULL DEFAULT 0,
   last_error   TEXT,
   PRIMARY KEY (chat_id, message_id)
@@ -73,6 +74,7 @@ class Message:
     enrichment: str | None = None
     note_path: str | None = None
     note_hash: str | None = None
+    forwarded_from: str | None = None
     attempts: int = 0
     last_error: str | None = None
 
@@ -83,6 +85,7 @@ _UPDATABLE = {
     "enrichment",
     "note_path",
     "note_hash",
+    "forwarded_from",
     "attempts",
     "last_error",
 }
@@ -109,12 +112,13 @@ class Store:
         *,
         transcript: str | None = None,
         audio_path: str | None = None,
+        forwarded_from: str | None = None,
     ) -> bool:
         """True — сообщение принято впервые. False — уже есть, ничего не меняем."""
         cur = self._conn.execute(
             "INSERT OR IGNORE INTO messages "
-            "(chat_id, message_id, state, received_at, transcript, audio_path) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
+            "(chat_id, message_id, state, received_at, transcript, audio_path, forwarded_from) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
             (
                 chat_id,
                 message_id,
@@ -122,6 +126,7 @@ class Store:
                 datetime.now(UTC).isoformat(),
                 transcript,
                 audio_path,
+                forwarded_from,
             ),
         )
         return cur.rowcount == 1

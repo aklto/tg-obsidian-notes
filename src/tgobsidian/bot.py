@@ -22,7 +22,7 @@ import contextlib
 import logging
 import re
 import tempfile
-from collections.abc import Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable
 from pathlib import Path
 
 from aiogram import Bot, Dispatcher, F
@@ -140,6 +140,26 @@ async def _answer(message: TgMessage, text: str) -> None:
         log.exception("не удалось отправить ответ")
 
 
+def stuck_reply(result: Result, secrets: Iterable[str] = ()) -> str:
+    """Отдельное сообщение владельцу о сообщении, которое не доигрывается.
+
+    Уходит один раз: решение, когда предупреждать, принимает конвейер.
+    """
+    if result.state is State.FAILED:
+        head = f"Сообщение {result.message_id} обработать не удалось, повторов больше не будет."
+        tail = "Заметки нет: если она нужна, отправь сообщение ещё раз."
+    else:
+        head = (
+            f"Сообщение {result.message_id} не удаётся довести до конца: "
+            f"{result.attempts} неудач подряд."
+        )
+        tail = (
+            "Сообщение не потеряно, я продолжаю повторять сам. "
+            "Не отправляй повторно: получится вторая заметка."
+        )
+    return _redact(f"{head}\nПричина: {_safe_error(result.error, secrets)}\n{tail}", secrets)
+
+
 def build_dispatcher(cfg: Config, pipeline: Pipeline) -> Dispatcher:
     dp = Dispatcher()
     secrets = tuple(x for x in (cfg.tg_token, cfg.openai_api_key) if x)
@@ -251,24 +271,46 @@ def build_dispatcher(cfg: Config, pipeline: Pipeline) -> Dispatcher:
     return dp
 
 
-async def resume_loop(resume: Callable[[], list[Result]], interval_s: float) -> None:
-    """Периодически доигрывает незавершённое. Исключение не выходит из цикла."""
+async def resume_loop(
+    resume: Callable[[], list[Result]],
+    interval_s: float,
+    notify: Callable[[Result], Awaitable[None]] | None = None,
+) -> None:
+    """Периодически доигрывает незавершённое. Исключение не выходит из цикла.
+
+    Проход молчит, пока всё в порядке: владельцу уходит только то, что конвейер
+    пометил ``needs_alert``, а он поднимает флаг один раз на сообщение.
+    """
     while True:
         await asyncio.sleep(interval_s)
         try:
             results = resume()
         except Exception:
             log.exception("периодическое восстановление не удалось, продолжаю")
-        else:
-            done = sum(r.state is State.COMMITTED for r in results)
-            if done:
-                log.info("восстановлено незавершённых сообщений: %d", done)
+            continue
+        done = sum(r.state is State.COMMITTED for r in results)
+        if done:
+            log.info("восстановлено незавершённых сообщений: %d", done)
+        if notify is None:
+            continue
+        for result in results:
+            if not result.needs_alert:
+                continue
+            try:
+                await notify(result)
+            except Exception:
+                log.exception("не удалось предупредить владельца о застрявшем сообщении")
 
 
 async def run(cfg: Config, pipeline: Pipeline) -> None:
     bot = Bot(token=cfg.tg_token)
     dp = build_dispatcher(cfg, pipeline)
-    resumer = asyncio.create_task(resume_loop(pipeline.resume_all, RESUME_INTERVAL_S))
+    secrets = tuple(x for x in (cfg.tg_token, cfg.openai_api_key) if x)
+
+    async def notify(result: Result) -> None:
+        await bot.send_message(result.chat_id, stuck_reply(result, secrets))
+
+    resumer = asyncio.create_task(resume_loop(pipeline.resume_all, RESUME_INTERVAL_S, notify))
     try:
         try:
             await dp.start_polling(bot)

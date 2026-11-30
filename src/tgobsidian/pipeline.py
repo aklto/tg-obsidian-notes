@@ -83,6 +83,13 @@ _DURATION_TOLERANCE_MIN_S = 2.0
 _DURATION_TOLERANCE_FRACTION = 0.02
 
 
+# Сколько неудач подряд по одному сообщению проходит молча, прежде чем владельцу
+# уходит отдельное уведомление. Проход восстановления идёт раз в минуту, поэтому
+# 10 — это около десяти минут непрерывного отказа: мигнувшая сеть столько не живёт,
+# а отозванный ключ или переименованный репозиторий обнаружатся в то же утро.
+FAILURE_ALERT_AFTER = 10
+
+
 @dataclass(frozen=True)
 class Result:
     note_rel: str | None
@@ -91,10 +98,33 @@ class Result:
     error: str | None = None
     halted: bool = False
     asr_failed: bool = False
+    chat_id: int = 0
+    message_id: int = 0
+    attempts: int = 0
+    # Git недоступен для этого сообщения, значит недоступен и для остальных:
+    # проход восстановления на этом месте прерывается.
+    git_failed: bool = False
+    # Владельцу пора сказать, что сообщение застряло. Выставляется ровно один раз
+    # на сообщение, поэтому уведомление не может пойти по кругу.
+    needs_alert: bool = False
 
 
 def _asr_failed(msg: Message) -> bool:
     return bool(msg.audio_path) and not msg.transcript
+
+
+def _needs_alert(msg: Message) -> bool:
+    """Ровно на K-й неудаче подряд, и только на ней.
+
+    Строгое равенство, а не «>=»: счётчик растёт на единицу за проход, поэтому
+    уведомление уходит один раз и не превращается в поток сообщений каждую минуту.
+
+    FAILED уведомляет всегда: это терминальное состояние, оно не входит в
+    ``pending()``, значит сообщение сюда попадает ровно один раз и зацикливания нет.
+    """
+    if msg.state is State.FAILED:
+        return True
+    return msg.state is not State.COMMITTED and msg.attempts == FAILURE_ALERT_AFTER
 
 
 class Pipeline:
@@ -162,17 +192,37 @@ class Pipeline:
         """Периодический проход. Останов сбрасывается: расхождение мог разобрать человек.
 
         Если оно на месте, первое же сообщение снова поднимет ``_halted``, и git не
-        будут дёргать на каждое следующее. Исключение одного сообщения не мешает остальным.
+        будут дёргать на каждое следующее.
+
+        Недоступный git — это свойство сети, а не сообщения: первая же ошибка git
+        прекращает проход. Иначе каждое из N ожидающих сообщений платит свои 15–180 с
+        (SSH-таймаут, fetch, merge-base, merge), и двадцать заметок блокируют поток
+        цикла событий на полчаса — бот выглядит мёртвым. Следующий тик повторит.
+        Исключение, не связанное с git, одного сообщения не мешает остальным:
+        отравленное сообщение не должно морить очередь голодом.
         """
         self._halted = False
         results: list[Result] = []
         for m in self._store.pending():
             try:
-                results.append(self.drive(m.chat_id, m.message_id))
+                result = self.drive(m.chat_id, m.message_id)
+            except GitError as exc:
+                log.warning("git недоступен, прерываю проход восстановления: %s", exc)
+                break
             except Exception:
                 log.exception(
                     "не удалось обработать сообщение (%s, %s)", m.chat_id, m.message_id
                 )
+                continue
+            results.append(result)
+            if result.git_failed:
+                log.warning(
+                    "git недоступен, прерываю проход восстановления после (%s, %s): %s",
+                    m.chat_id,
+                    m.message_id,
+                    result.error,
+                )
+                break
         return results
 
     def obsidian_uri(self, note_rel: str) -> str:
@@ -206,8 +256,9 @@ class Pipeline:
         elif msg.state is State.NOTED:
             links = self._links_in(msg.note_path)
 
+        git_failed = False
         if msg.state is State.NOTED:
-            msg = self._commit_and_push(msg)
+            msg, git_failed = self._commit_and_push(msg)
 
         return Result(
             note_rel=msg.note_path,
@@ -216,6 +267,11 @@ class Pipeline:
             error=msg.last_error,
             halted=self._halted and msg.state is State.NOTED,
             asr_failed=_asr_failed(msg),
+            chat_id=msg.chat_id,
+            message_id=msg.message_id,
+            attempts=msg.attempts,
+            git_failed=git_failed,
+            needs_alert=_needs_alert(msg),
         )
 
     def _transcribe(self, msg: Message) -> Message:
@@ -256,18 +312,51 @@ class Pipeline:
         return self._reload(msg)
 
     def _fail(self, msg: Message, reason: str) -> Result:
+        """Терминальное состояние: FAILED не входит в ``pending()``.
+
+        Поэтому оно обязано быть громким — в журнале ошибкой, владельцу отдельным
+        уведомлением. Иначе сообщение попадает в единственное состояние, из которого
+        оно не двигается и о котором никто не узнаёт.
+        """
+        log.error(
+            "сообщение (%s, %s) переведено в failed: %s", msg.chat_id, msg.message_id, reason
+        )
         self._store.set_state(msg.chat_id, msg.message_id, State.FAILED, last_error=reason)
-        return Result(note_rel=msg.note_path, state=State.FAILED, error=reason)
+        return Result(
+            note_rel=msg.note_path,
+            state=State.FAILED,
+            error=reason,
+            chat_id=msg.chat_id,
+            message_id=msg.message_id,
+            attempts=msg.attempts,
+            needs_alert=True,
+        )
 
     def _retry_later(self, msg: Message, reason: str) -> Result:
+        attempts = msg.attempts + 1
+        log.warning(
+            "сообщение (%s, %s) отложено, попытка %d: %s",
+            msg.chat_id,
+            msg.message_id,
+            attempts,
+            reason,
+        )
         self._store.set_state(
             msg.chat_id,
             msg.message_id,
             msg.state,
             last_error=reason,
-            attempts=msg.attempts + 1,
+            attempts=attempts,
         )
-        return Result(note_rel=msg.note_path, state=msg.state, error=reason)
+        return Result(
+            note_rel=msg.note_path,
+            state=msg.state,
+            error=reason,
+            chat_id=msg.chat_id,
+            message_id=msg.message_id,
+            attempts=attempts,
+            needs_alert=attempts == FAILURE_ALERT_AFTER,
+        )
 
     def _links_in(self, note_rel: str | None) -> tuple[str, ...]:
         if note_rel is None:
@@ -329,6 +418,8 @@ class Pipeline:
             )
             rel = str(path.relative_to(self._cfg.vault_path))
 
+        # attempts обнуляется на каждом удачном шаге: счётчик означает «неудач подряд
+        # на текущем шаге», иначе порог уведомления срабатывал бы от суммы по разным шагам.
         self._store.set_state(
             msg.chat_id,
             msg.message_id,
@@ -336,14 +427,16 @@ class Pipeline:
             note_path=rel,
             note_hash=digest,
             last_error=None,
+            attempts=0,
         )
         return self._reload(msg), links
 
-    def _commit_and_push(self, msg: Message) -> Message:
+    def _commit_and_push(self, msg: Message) -> tuple[Message, bool]:
+        """Возвращает сообщение и признак «git подвёл», по которому проход прерывается."""
         rel = msg.note_path
         if rel is None or not (self._cfg.vault_path / rel).is_file():
             self._fail(msg, f"заметка не найдена на диске: {rel}")
-            return self._reload(msg)
+            return self._reload(msg), False
 
         # InvariantViolation и PushFailed — подклассы GitError, поэтому порядок важен:
         # первым идёт остановка, вторым — общий повтор.
@@ -354,6 +447,12 @@ class Pipeline:
             self._git.push()
         except InvariantViolation as exc:
             self._halted = True
+            log.warning(
+                "синхронизация остановлена на сообщении (%s, %s): %s",
+                msg.chat_id,
+                msg.message_id,
+                exc,
+            )
             self._store.set_state(
                 msg.chat_id,
                 msg.message_id,
@@ -362,6 +461,13 @@ class Pipeline:
                 attempts=msg.attempts + 1,
             )
         except GitError as exc:
+            log.warning(
+                "git не отдал заметку сообщения (%s, %s), попытка %d: %s",
+                msg.chat_id,
+                msg.message_id,
+                msg.attempts + 1,
+                exc,
+            )
             self._store.set_state(
                 msg.chat_id,
                 msg.message_id,
@@ -370,8 +476,17 @@ class Pipeline:
                 attempts=msg.attempts + 1,
             )
         else:
+            if msg.attempts:
+                # «Доехало с опозданием» и «висит неделю» должны различаться в журнале.
+                log.info(
+                    "заметка сообщения (%s, %s) закоммичена после %d неудачных попыток",
+                    msg.chat_id,
+                    msg.message_id,
+                    msg.attempts,
+                )
             self._store.set_state(msg.chat_id, msg.message_id, State.COMMITTED, last_error=None)
-        return self._reload(msg)
+            return self._reload(msg), False
+        return self._reload(msg), True
 
     def _reload(self, msg: Message) -> Message:
         updated = self._store.get(msg.chat_id, msg.message_id)

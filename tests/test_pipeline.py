@@ -1,3 +1,4 @@
+import logging
 import subprocess
 from collections.abc import Iterator
 from pathlib import Path
@@ -8,7 +9,7 @@ from tgobsidian.asr import AsrError, Transcript
 from tgobsidian.audio import AudioError
 from tgobsidian.config import Config
 from tgobsidian.index import VaultIndex
-from tgobsidian.pipeline import Pipeline, Result
+from tgobsidian.pipeline import FAILURE_ALERT_AFTER, Pipeline, Result
 from tgobsidian.store import State, Store
 from tgobsidian.vaultgit import GitError, InvariantViolation, PushFailed, VaultGit
 
@@ -446,6 +447,133 @@ def test_resume_all_continues_past_a_message_that_raises(
     monkeypatch.setattr(pipe, "drive", drive)
     results = pipe.resume_all()
     assert [r.state for r in results] == [State.COMMITTED]
+
+
+def test_resume_stops_the_pass_on_the_first_git_failure(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg, store, index, git = env
+    pipe = Pipeline(cfg, store, index, git)
+    for mid in (100, 101, 102):
+        pipe.submit_text(1, mid, f"текст {mid}")
+    calls = 0
+
+    def unreachable() -> None:
+        nonlocal calls
+        calls += 1
+        raise GitError("ssh: connect to host github.com port 22: Network is unreachable")
+
+    monkeypatch.setattr(git, "fetch_and_fast_forward", unreachable)
+    results = pipe.resume_all()
+    assert calls == 1
+    assert len(results) == 1
+    # Остальные два сообщения даже не тронуты: за ними не ходили в сеть.
+    assert [m.state for m in store.pending()] == [State.NOTED, State.RECEIVED, State.RECEIVED]
+
+    monkeypatch.undo()
+    assert [r.state for r in pipe.resume_all()] == [State.COMMITTED] * 3
+
+
+def test_resume_still_steps_over_a_non_git_exception(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg, store, index, git = env
+    pipe = Pipeline(cfg, store, index, git)
+    pipe.submit_text(1, 100, "первая")
+    pipe.submit_text(1, 101, "вторая")
+    real_drive = pipe.drive
+
+    def drive(chat_id: int, message_id: int) -> Result:
+        if message_id == 100:
+            raise RuntimeError("poison")
+        return real_drive(chat_id, message_id)
+
+    monkeypatch.setattr(pipe, "drive", drive)
+    assert [r.state for r in pipe.resume_all()] == [State.COMMITTED]
+
+
+def test_push_failure_is_logged_with_message_identity(
+    env: Env, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    cfg, store, index, git = env
+    pipe = Pipeline(cfg, store, index, git)
+
+    def boom() -> None:
+        raise PushFailed("permission denied (publickey)")
+
+    monkeypatch.setattr(git, "push", boom)
+    pipe.submit_text(1, 100, "текст")
+    with caplog.at_level(logging.WARNING, logger="tgobsidian.pipeline"):
+        pipe.drive(1, 100)
+    messages = [r.getMessage() for r in caplog.records]
+    assert any("publickey" in m and "100" in m for m in messages)
+
+
+def test_write_failure_is_logged_with_message_identity(
+    env: Env, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    cfg, store, index, git = env
+    pipe = Pipeline(cfg, store, index, git)
+    pipe.submit_text(1, 100, "текст")
+
+    def boom(*_a: object, **_k: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr("tgobsidian.pipeline.write_note", boom)
+    with caplog.at_level(logging.WARNING, logger="tgobsidian.pipeline"):
+        pipe.drive(1, 100)
+    logged = [r.getMessage() for r in caplog.records]
+    assert any("disk full" in m and "100" in m for m in logged)
+
+
+def test_failed_transition_is_logged_as_error_and_alerts_the_owner(
+    env: Env, caplog: pytest.LogCaptureFixture
+) -> None:
+    cfg, store, index, git = env
+    store.add_message(1, 100, transcript="текст")
+    store.set_state(1, 100, State.NOTED, note_path="Inbox/ghost.md", note_hash="x")
+    with caplog.at_level(logging.ERROR, logger="tgobsidian.pipeline"):
+        result = Pipeline(cfg, store, index, git).drive(1, 100)
+    assert result.state is State.FAILED
+    assert result.needs_alert is True
+    assert result.chat_id == 1
+    assert result.message_id == 100
+    errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+    assert any("ghost.md" in m and "100" in m for m in errors)
+
+
+def test_commit_after_a_delay_is_logged(
+    env: Env, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    cfg, store, index, git = env
+    pipe = Pipeline(cfg, store, index, git)
+
+    def boom() -> None:
+        raise PushFailed("network down")
+
+    monkeypatch.setattr(git, "push", boom)
+    pipe.submit_text(1, 100, "текст")
+    pipe.drive(1, 100)
+    monkeypatch.undo()
+    with caplog.at_level(logging.INFO, logger="tgobsidian.pipeline"):
+        assert pipe.drive(1, 100).state is State.COMMITTED
+    assert any("100" in r.getMessage() for r in caplog.records)
+
+
+def test_owner_is_alerted_exactly_once_after_k_consecutive_failures(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg, store, index, git = env
+    pipe = Pipeline(cfg, store, index, git)
+
+    def boom() -> None:
+        raise PushFailed("network down")
+
+    monkeypatch.setattr(git, "push", boom)
+    pipe.submit_text(1, 100, "текст")
+    alerts = [pipe.drive(1, 100).needs_alert for _ in range(FAILURE_ALERT_AFTER + 3)]
+    assert alerts.count(True) == 1
+    assert alerts.index(True) == FAILURE_ALERT_AFTER - 1
 
 
 class StubAsr:

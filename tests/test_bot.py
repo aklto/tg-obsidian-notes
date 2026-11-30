@@ -204,6 +204,74 @@ async def test_resume_loop_logs_failure(caplog: pytest.LogCaptureFixture) -> Non
     assert any(r.exc_info for r in caplog.records)
 
 
+async def test_resume_loop_notifies_the_owner_only_about_alerting_results() -> None:
+    stuck = Result(
+        note_rel=None,
+        state=State.NOTED,
+        error="permission denied (publickey)",
+        chat_id=1,
+        message_id=7,
+        attempts=10,
+        needs_alert=True,
+    )
+    quiet = Result(note_rel="Inbox/a.md", state=State.COMMITTED, chat_id=1, message_id=8)
+    seen = asyncio.Event()
+    notify = AsyncMock(side_effect=lambda _r: seen.set())
+
+    task = asyncio.create_task(resume_loop(lambda: [stuck, quiet], 0.001, notify))
+    await asyncio.wait_for(seen.wait(), timeout=5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert notify.await_args_list[0].args[0] is stuck
+    assert all(call.args[0] is stuck for call in notify.await_args_list)
+
+
+async def test_resume_loop_survives_a_failing_notification() -> None:
+    stuck = Result(note_rel=None, state=State.NOTED, error="x", chat_id=1, needs_alert=True)
+    calls = 0
+
+    def resume() -> list[Result]:
+        nonlocal calls
+        calls += 1
+        return [stuck]
+
+    notify = AsyncMock(side_effect=RuntimeError("telegram down"))
+    task = asyncio.create_task(resume_loop(resume, 0.001, notify))
+    await asyncio.sleep(0.05)
+    assert not task.done()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert calls >= 2
+
+
+def test_stuck_reply_names_the_failure_and_warns_against_resending() -> None:
+    text = bot.stuck_reply(
+        Result(
+            note_rel=None,
+            state=State.NOTED,
+            error="permission denied (publickey)",
+            chat_id=1,
+            message_id=7,
+            attempts=10,
+            needs_alert=True,
+        ),
+        (),
+    )
+    assert "10" in text
+    assert "publickey" in text
+    assert "втор" in text.lower()
+
+
+def test_stuck_reply_hides_secrets() -> None:
+    text = bot.stuck_reply(
+        Result(note_rel=None, state=State.NOTED, error=f"key {CFG.tg_token}", needs_alert=True),
+        (CFG.tg_token,),
+    )
+    assert CFG.tg_token not in text
+
+
 def test_resume_interval_is_a_minute() -> None:
     assert bot.RESUME_INTERVAL_S == 60
 

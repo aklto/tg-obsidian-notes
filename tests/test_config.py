@@ -1,0 +1,79 @@
+from dataclasses import FrozenInstanceError
+from pathlib import Path
+
+import pytest
+
+from tgobsidian.config import Config, ConfigError, load_config
+
+BASE = {
+    "TG_BOT_TOKEN": "123:abc",
+    "ALLOWED_CHAT_IDS": "123456789",
+    "VAULT_PATH": "/tmp/vault",
+    "DB_PATH": "/tmp/state.db",
+}
+
+
+def test_loads_minimal_env():
+    cfg = load_config(BASE)
+    assert isinstance(cfg, Config)
+    assert cfg.tg_token == "123:abc"
+    assert cfg.allowed_chat_ids == frozenset({123456789})
+    assert cfg.openai_api_key is None
+    assert cfg.max_links_per_note == 5
+    assert cfg.git_author_name == "tg-obsidian-bot"
+    assert cfg.asr_model == "gpt-transcribe"
+
+
+def test_parses_multiple_chat_ids_ignoring_spaces():
+    cfg = load_config(BASE | {"ALLOWED_CHAT_IDS": " 1 , 2,3 "})
+    assert cfg.allowed_chat_ids == frozenset({1, 2, 3})
+
+
+def test_missing_token_is_an_error():
+    env = {k: v for k, v in BASE.items() if k != "TG_BOT_TOKEN"}
+    with pytest.raises(ConfigError, match="TG_BOT_TOKEN"):
+        load_config(env)
+
+
+def test_empty_whitelist_is_an_error():
+    with pytest.raises(ConfigError, match="ALLOWED_CHAT_IDS"):
+        load_config(BASE | {"ALLOWED_CHAT_IDS": ""})
+
+
+def test_non_numeric_chat_id_is_an_error():
+    with pytest.raises(ConfigError, match="ALLOWED_CHAT_IDS"):
+        load_config(BASE | {"ALLOWED_CHAT_IDS": "1,abc"})
+
+
+def test_config_is_frozen():
+    cfg = load_config(BASE)
+    with pytest.raises(FrozenInstanceError):
+        cfg.tg_token = "other"  # type: ignore[misc]
+
+
+def test_chat_ids_of_only_separators_is_an_error():
+    with pytest.raises(ConfigError, match="ALLOWED_CHAT_IDS"):
+        load_config(BASE | {"ALLOWED_CHAT_IDS": " , "})
+
+
+def test_api_key_is_stripped_when_present():
+    cfg = load_config(BASE | {"OPENAI_API_KEY": "  sk-test  "})
+    assert cfg.openai_api_key == "sk-test"
+
+
+def test_blank_api_key_becomes_none():
+    cfg = load_config(BASE | {"OPENAI_API_KEY": "   "})
+    assert cfg.openai_api_key is None
+
+
+def test_paths_are_path_objects():
+    cfg = load_config(BASE)
+    assert cfg.vault_path == Path("/tmp/vault")
+    assert cfg.db_path == Path("/tmp/state.db")
+
+
+@pytest.mark.parametrize("missing", ["VAULT_PATH", "DB_PATH", "ALLOWED_CHAT_IDS"])
+def test_each_required_key_is_checked(missing: str):
+    env = {k: v for k, v in BASE.items() if k != missing}
+    with pytest.raises(ConfigError, match=missing):
+        load_config(env)

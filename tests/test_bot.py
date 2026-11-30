@@ -342,6 +342,57 @@ def test_unsupported_reply_has_no_stale_text_only_claim() -> None:
     assert "только текст" not in UNSUPPORTED_REPLY.lower()
 
 
+def test_submit_error_reply_asks_to_resend_because_nothing_was_stored() -> None:
+    assert "ещё раз" in INTERNAL_ERROR_REPLY
+
+
+async def test_drive_failure_does_not_ask_to_resend_an_accepted_message() -> None:
+    pipe = _fake_pipeline()
+    pipe.drive.side_effect = RuntimeError("database or disk is full")
+    on_text = _handlers(build_dispatcher(CFG, pipe))[0]
+    msg = _fake_message(1, "привет")
+    await on_text(msg)
+    pipe.submit_text.assert_called_once()
+    reply = msg.answer.await_args.args[0]
+    assert reply != INTERNAL_ERROR_REPLY
+    assert "ещё раз" not in reply
+    assert "втор" in reply.lower()
+
+
+async def test_voice_drive_failure_does_not_ask_to_resend_an_accepted_message() -> None:
+    pipe = _voice_pipeline()
+    pipe.drive.side_effect = RuntimeError("database or disk is full")
+    on_voice = _handlers(build_dispatcher(CFG, pipe))[1]
+    msg = _voice_message()
+    await on_voice(msg)
+    pipe.submit_voice.assert_called_once()
+    reply = msg.answer.await_args.args[0]
+    assert reply != INTERNAL_ERROR_REPLY
+    assert "ещё раз" not in reply
+    assert "втор" in reply.lower()
+
+
+def test_reply_on_retryable_state_promises_retry_and_warns_about_duplicate() -> None:
+    text = reply_text(Result(note_rel=None, state=State.RECEIVED, error="disk full"), None)
+    assert "повторю" in text.lower()
+    assert "втор" in text.lower()
+
+
+def test_reply_on_failed_state_stays_final_and_promises_nothing() -> None:
+    text = reply_text(Result(note_rel=None, state=State.FAILED, error="boom"), None)
+    assert "повторю" not in text.lower()
+
+
+async def test_command_text_is_not_stored_as_a_note() -> None:
+    pipe = _fake_pipeline()
+    on_text = _handlers(build_dispatcher(CFG, pipe))[0]
+    msg = _fake_message(1, "/start")
+    await on_text(msg)
+    pipe.submit_text.assert_not_called()
+    pipe.drive.assert_not_called()
+    msg.answer.assert_awaited_once_with(bot.COMMAND_REPLY)
+
+
 def _voice_message(
     chat_id: int = 1,
     *,

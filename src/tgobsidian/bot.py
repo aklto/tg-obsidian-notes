@@ -56,7 +56,17 @@ DOWNLOAD_FAILED_REPLY = (
 # проверялось на практике. Превышение всё равно даёт понятный ответ, а не traceback.
 MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024
 
-INTERNAL_ERROR_REPLY = "Внутренняя ошибка: заметка может быть не сохранена, отправь ещё раз"
+# Два разных отказа требуют двух разных советов. До того, как submit_* вернул
+# управление, строки в базе нет: повтор безопасен и нужен. После — строка есть,
+# resume_all доиграет её из любого состояния, а повтор приедет с новым message_id,
+# промахнётся по ключу идемпотентности и создаст вторую заметку на ту же диктовку.
+INTERNAL_ERROR_REPLY = "Внутренняя ошибка: сообщение не принято, отправь ещё раз"
+ACCEPTED_ERROR_REPLY = (
+    "Сообщение принято и не потеряно, но обработка прервалась на внутренней ошибке. "
+    "Я доведу её сам. Не отправляй повторно: получится вторая заметка."
+)
+
+COMMAND_REPLY = "Команды пока не поддержаны, заметка не создана."
 
 _ERROR_LIMIT = 300
 _URL_CREDENTIALS = re.compile(r"(://)[^/\s@]+@")
@@ -110,7 +120,24 @@ def _compose(result: Result, uri: str | None, secrets: Iterable[str]) -> str:
             f"Заметка сохранена локально: {result.note_rel}\n"
             f"Синк отложен, повторю позже. Причина: {_safe_error(result.error, secrets)}"
         )
-    return f"Не получилось: {_safe_error(result.error, secrets)}"
+    if result.state is State.FAILED:
+        return f"Не получилось: {_safe_error(result.error, secrets)}"
+    # RECEIVED, TRANSCRIBED и ENRICHED остаются в pending(): resume_all вернётся к ним
+    # через минуту, поэтому ответ не должен звучать как окончательный отказ.
+    return (
+        f"Пока не записал заметку: {_safe_error(result.error, secrets)}\n"
+        "Сообщение не потеряно, повторю сам. Не отправляй повторно: "
+        "получится вторая заметка."
+    )
+
+
+async def _answer(message: TgMessage, text: str) -> None:
+    """Ответ, который не выносит исключение наружу: сбой отправки не должен
+    превращаться в повторную обработку уже принятого сообщения."""
+    try:
+        await message.answer(text)
+    except Exception:
+        log.exception("не удалось отправить ответ")
 
 
 def build_dispatcher(cfg: Config, pipeline: Pipeline) -> Dispatcher:
@@ -122,23 +149,28 @@ def build_dispatcher(cfg: Config, pipeline: Pipeline) -> Dispatcher:
         if not is_allowed(cfg, message.chat.id):
             log.warning("отклонён чат %s", message.chat.id)
             return
+        text = message.text or ""
+        if text.startswith("/"):
+            await _answer(message, COMMAND_REPLY)
+            return
+        # Флаг отделяет «строки в базе нет» от «строка есть»: только во втором
+        # случае просить повтор нельзя.
+        accepted = False
         try:
             origin = message.forward_origin
             pipeline.submit_text(
                 message.chat.id,
                 message.message_id,
-                message.text or "",
+                text,
                 forwarded_from=origin.type if origin is not None else None,
             )
+            accepted = True
             result = pipeline.drive(message.chat.id, message.message_id)
         except Exception:
             # aiogram подтверждает обновление и после исключения: без ответа
             # потерянное сообщение осталось бы незамеченным.
             log.exception("ошибка при обработке сообщения")
-            try:
-                await message.answer(INTERNAL_ERROR_REPLY)
-            except Exception:
-                log.exception("не удалось отправить ответ об ошибке")
+            await _answer(message, ACCEPTED_ERROR_REPLY if accepted else INTERNAL_ERROR_REPLY)
             return
         # Всё ниже выполняется после коммита: сбой здесь не повод просить повторить
         # сообщение, повтор получил бы другой message_id и создал бы дубль.
@@ -148,11 +180,7 @@ def build_dispatcher(cfg: Config, pipeline: Pipeline) -> Dispatcher:
                 uri = pipeline.obsidian_uri(result.note_rel)
             except Exception:
                 log.exception("не удалось собрать ссылку obsidian://, отвечаю без неё")
-        reply = reply_text(result, uri, secrets)
-        try:
-            await message.answer(reply)
-        except Exception:
-            log.exception("не удалось отправить ответ")
+        await _answer(message, reply_text(result, uri, secrets))
 
     @dp.message(F.voice | F.audio)
     async def on_voice(message: TgMessage) -> None:
@@ -171,6 +199,7 @@ def build_dispatcher(cfg: Config, pipeline: Pipeline) -> Dispatcher:
         suffix = Path(name).suffix
         if not suffix[1:].isalnum():
             suffix = ""
+        accepted = False
         try:
             with tempfile.TemporaryDirectory() as tmp:
                 local = Path(tmp) / f"voice_{message.message_id}{suffix or '.ogg'}"
@@ -198,13 +227,11 @@ def build_dispatcher(cfg: Config, pipeline: Pipeline) -> Dispatcher:
                     await message.answer(TRUNCATED_REPLY)
                     return
                 pipeline.submit_voice(message.chat.id, message.message_id, local)
+                accepted = True
             result = pipeline.drive(message.chat.id, message.message_id)
         except Exception:
             log.exception("ошибка при обработке голосового")
-            try:
-                await message.answer(INTERNAL_ERROR_REPLY)
-            except Exception:
-                log.exception("не удалось отправить ответ об ошибке")
+            await _answer(message, ACCEPTED_ERROR_REPLY if accepted else INTERNAL_ERROR_REPLY)
             return
         uri: str | None = None
         if result.note_rel:
@@ -212,10 +239,7 @@ def build_dispatcher(cfg: Config, pipeline: Pipeline) -> Dispatcher:
                 uri = pipeline.obsidian_uri(result.note_rel)
             except Exception:
                 log.exception("не удалось собрать ссылку obsidian://, отвечаю без неё")
-        try:
-            await message.answer(reply_text(result, uri, secrets))
-        except Exception:
-            log.exception("не удалось отправить ответ")
+        await _answer(message, reply_text(result, uri, secrets))
 
     @dp.message()
     async def on_other(message: TgMessage) -> None:

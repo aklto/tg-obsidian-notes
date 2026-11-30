@@ -361,3 +361,43 @@ def test_drive_unknown_message_does_not_touch_store(env: Env) -> None:
     result = Pipeline(cfg, store, index, git).drive(1, 999)
     assert result.state is State.FAILED
     assert store.get(1, 999) is None
+
+
+def test_halted_drive_reports_halted_and_push_failure_does_not(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg, store, index, git = env
+    pipe = Pipeline(cfg, store, index, git)
+
+    def push_down() -> None:
+        raise PushFailed("network down")
+
+    monkeypatch.setattr(git, "push", push_down)
+    pipe.submit_text(1, 100, "первая")
+    retryable = pipe.drive(1, 100)
+    assert retryable.state is State.NOTED
+    assert retryable.halted is False
+
+    def diverged() -> None:
+        raise InvariantViolation("истории разошлись")
+
+    monkeypatch.setattr(git, "fetch_and_fast_forward", diverged)
+    halted = pipe.drive(1, 100)
+    assert halted.state is State.NOTED
+    assert halted.halted is True
+
+
+def test_message_arriving_while_halted_is_reported_as_halted(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg, store, index, git = env
+    pipe = Pipeline(cfg, store, index, git)
+
+    def diverged() -> None:
+        raise InvariantViolation("истории разошлись")
+
+    monkeypatch.setattr(git, "fetch_and_fast_forward", diverged)
+    pipe.submit_text(1, 100, "первая")
+    pipe.submit_text(1, 101, "вторая")
+    assert pipe.drive(1, 100).halted is True
+    assert pipe.drive(1, 101).halted is True

@@ -1,0 +1,214 @@
+import asyncio
+import logging
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+from aiogram import Dispatcher
+
+from tgobsidian import bot
+from tgobsidian.__main__ import _RedactingFormatter
+from tgobsidian.bot import (
+    UNSUPPORTED_REPLY,
+    build_dispatcher,
+    is_allowed,
+    reply_text,
+    resume_loop,
+)
+from tgobsidian.config import Config
+from tgobsidian.pipeline import Result
+from tgobsidian.store import State
+
+CFG = Config(
+    tg_token="123456789:FAKE-TOKEN-FOR-TESTS",
+    allowed_chat_ids=frozenset({1, 2}),
+    vault_path=Path("/tmp/vault"),
+    db_path=Path("/tmp/state.db"),
+)
+
+
+def test_is_allowed_accepts_whitelisted() -> None:
+    assert is_allowed(CFG, 1) is True
+    assert is_allowed(CFG, 2) is True
+
+
+def test_is_allowed_rejects_others() -> None:
+    assert is_allowed(CFG, 123456789) is False
+
+
+def test_reply_on_committed_mentions_links_and_uri() -> None:
+    text = reply_text(
+        Result(note_rel="Inbox/a.md", state=State.COMMITTED, links=("Docker",)),
+        "obsidian://open?vault=v&file=Inbox%2Fa.md",
+    )
+    assert "Inbox/a.md" in text
+    assert "Docker" in text
+    assert "obsidian://" in text
+
+
+def test_reply_on_noted_says_sync_is_delayed_not_done() -> None:
+    text = reply_text(
+        Result(note_rel="Inbox/a.md", state=State.NOTED, error="network down"), None
+    )
+    assert "отложен" in text.lower()
+    assert "✅" not in text
+
+
+def test_reply_on_halt_differs_and_does_not_promise_retry() -> None:
+    retry = reply_text(Result(note_rel="Inbox/a.md", state=State.NOTED, error="x"), None)
+    halt = reply_text(
+        Result(note_rel="Inbox/a.md", state=State.NOTED, error="x", halted=True), None
+    )
+    assert halt != retry
+    assert "повторю" not in halt.lower()
+    assert "не потеряна" in halt
+    assert "✅" not in halt
+
+
+def test_reply_on_halt_before_note_is_written_is_still_a_halt() -> None:
+    text = reply_text(Result(note_rel=None, state=State.RECEIVED, error="x", halted=True), None)
+    assert "Не получилось" not in text
+    assert "не потеряна" in text
+
+
+def test_reply_on_failed_reports_error() -> None:
+    text = reply_text(Result(note_rel=None, state=State.FAILED, error="boom"), None)
+    assert "boom" in text
+
+
+def test_reply_without_links_omits_links_section() -> None:
+    text = reply_text(
+        Result(note_rel="Inbox/a.md", state=State.COMMITTED, links=()), "obsidian://x"
+    )
+    assert "Связи" not in text
+
+
+def test_unsupported_reply_is_explicit() -> None:
+    assert "не поддерж" in UNSUPPORTED_REPLY.lower()
+
+
+def _handlers(dp: Dispatcher) -> list[Any]:
+    return [h.callback for h in dp.message.handlers]
+
+
+def _fake_message(chat_id: int, text: str | None, forward: str | None = None) -> Any:
+    return SimpleNamespace(
+        chat=SimpleNamespace(id=chat_id),
+        message_id=7,
+        text=text,
+        forward_origin=SimpleNamespace(type=forward) if forward else None,
+        answer=AsyncMock(),
+    )
+
+
+def _fake_pipeline() -> MagicMock:
+    pipe = MagicMock()
+    pipe.drive.return_value = Result(note_rel="Inbox/a.md", state=State.COMMITTED)
+    pipe.obsidian_uri.return_value = "obsidian://open?vault=v&file=a"
+    return pipe
+
+
+def test_build_dispatcher_registers_text_and_fallback_handlers() -> None:
+    dp = build_dispatcher(CFG, _fake_pipeline())
+    assert isinstance(dp, Dispatcher)
+    assert len(_handlers(dp)) == 2
+
+
+async def test_text_from_unknown_chat_is_ignored_and_logged(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    pipe = _fake_pipeline()
+    on_text = _handlers(build_dispatcher(CFG, pipe))[0]
+    msg = _fake_message(999, "секрет")
+    with caplog.at_level(logging.WARNING, logger="tgobsidian.bot"):
+        await on_text(msg)
+    pipe.submit_text.assert_not_called()
+    pipe.drive.assert_not_called()
+    msg.answer.assert_not_awaited()
+    assert any("999" in r.getMessage() for r in caplog.records)
+
+
+async def test_unsupported_from_unknown_chat_gets_no_reply() -> None:
+    on_other = _handlers(build_dispatcher(CFG, _fake_pipeline()))[1]
+    msg = _fake_message(999, None)
+    await on_other(msg)
+    msg.answer.assert_not_awaited()
+
+
+async def test_unsupported_from_allowed_chat_gets_explicit_reply() -> None:
+    pipe = _fake_pipeline()
+    on_other = _handlers(build_dispatcher(CFG, pipe))[1]
+    msg = _fake_message(1, None)
+    await on_other(msg)
+    msg.answer.assert_awaited_once_with(UNSUPPORTED_REPLY)
+    pipe.submit_text.assert_not_called()
+
+
+async def test_text_from_allowed_chat_is_submitted_driven_and_answered() -> None:
+    pipe = _fake_pipeline()
+    on_text = _handlers(build_dispatcher(CFG, pipe))[0]
+    msg = _fake_message(1, "привет", forward="channel")
+    await on_text(msg)
+    pipe.submit_text.assert_called_once_with(1, 7, "привет", forwarded_from="channel")
+    pipe.drive.assert_called_once_with(1, 7)
+    msg.answer.assert_awaited_once()
+    assert "Inbox/a.md" in msg.answer.await_args.args[0]
+
+
+async def test_resume_loop_survives_exceptions_and_keeps_running() -> None:
+    calls = 0
+    third = asyncio.Event()
+
+    def flaky() -> list[Result]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("transient")
+        if calls == 3:
+            third.set()
+        return []
+
+    task = asyncio.create_task(resume_loop(flaky, 0.001))
+    await asyncio.wait_for(third.wait(), timeout=5)
+    assert not task.done()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert calls >= 3
+
+
+async def test_resume_loop_logs_failure(caplog: pytest.LogCaptureFixture) -> None:
+    seen = asyncio.Event()
+
+    def boom() -> list[Result]:
+        seen.set()
+        raise RuntimeError("transient")
+
+    with caplog.at_level(logging.ERROR, logger="tgobsidian.bot"):
+        task = asyncio.create_task(resume_loop(boom, 0.001))
+        await asyncio.wait_for(seen.wait(), timeout=5)
+        await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert any(r.exc_info for r in caplog.records)
+
+
+def test_resume_interval_is_a_minute() -> None:
+    assert bot.RESUME_INTERVAL_S == 60
+
+
+def test_log_formatter_redacts_token_in_message_and_traceback() -> None:
+    fmt = _RedactingFormatter(CFG.tg_token, "%(message)s")
+    try:
+        raise RuntimeError(f"url /bot{CFG.tg_token}/getUpdates")
+    except RuntimeError:
+        record = logging.LogRecord(
+            "x", logging.ERROR, __file__, 1, "token=%s", (CFG.tg_token,), sys.exc_info()
+        )
+    out = fmt.format(record)
+    assert CFG.tg_token not in out
+    assert "[token]" in out

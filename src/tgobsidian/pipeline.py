@@ -67,6 +67,7 @@ class Result:
     state: State
     links: tuple[str, ...] = ()
     error: str | None = None
+    halted: bool = False
 
 
 class Pipeline:
@@ -115,6 +116,7 @@ class Pipeline:
                 note_rel=msg.note_path,
                 state=msg.state,
                 error="пуши остановлены до разбора нарушения инварианта",
+                halted=True,
             )
 
         links: tuple[str, ...] = ()
@@ -136,6 +138,7 @@ class Pipeline:
             state=msg.state,
             links=links,
             error=msg.last_error,
+            halted=self._halted and msg.state is State.NOTED,
         )
 
     def _fail(self, msg: Message, reason: str) -> Result:

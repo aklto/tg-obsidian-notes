@@ -1,0 +1,60 @@
+"""Точка входа: сначала доигрываем незавершённое, затем polling."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+
+from .bot import run
+from .config import load_config
+from .index import VaultIndex
+from .pipeline import Pipeline
+from .store import Store
+from .vaultgit import VaultGit
+
+
+class _RedactingFormatter(logging.Formatter):
+    """Вырезает токен из итоговой строки лога, включая текст traceback."""
+
+    def __init__(self, secret: str, fmt: str) -> None:
+        super().__init__(fmt)
+        self._secret = secret
+
+    def format(self, record: logging.LogRecord) -> str:
+        return super().format(record).replace(self._secret, "[token]")
+
+
+def main() -> None:
+    cfg = load_config(os.environ)
+
+    handler = logging.StreamHandler()
+    handler.setFormatter(
+        _RedactingFormatter(cfg.tg_token, "%(asctime)s %(levelname)s %(name)s %(message)s")
+    )
+    logging.basicConfig(level=logging.INFO, handlers=[handler])
+    log = logging.getLogger("tgobsidian")
+
+    store = Store(cfg.db_path)
+    store.init_schema()
+    index = VaultIndex(cfg.vault_path)
+    index.rebuild()
+    git = VaultGit(
+        cfg.vault_path,
+        author_name=cfg.git_author_name,
+        author_email=cfg.git_author_email,
+    )
+    pipeline = Pipeline(cfg, store, index, git)
+
+    recovered = pipeline.resume_all()
+    if recovered:
+        log.info("восстановлено незавершённых сообщений: %d", len(recovered))
+
+    try:
+        asyncio.run(run(cfg, pipeline))
+    finally:
+        store.close()
+
+
+if __name__ == "__main__":
+    main()

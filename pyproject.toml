@@ -30,6 +30,9 @@ select = ["E", "F", "W", "I", "N", "UP", "B", "C4", "SIM", "RET", "PTH", "RUF"]
 "src/tgobsidian/vaultgit.py" = ["RUF001", "RUF002", "RUF003"]
 # Русский текст в докстринге и комментариях pipeline.py — по той же причине.
 "src/tgobsidian/pipeline.py" = ["RUF001", "RUF002", "RUF003"]
+# Русские тексты ответов и докстринг bot.py — по той же причине.
+"src/tgobsidian/bot.py" = ["RUF001", "RUF002", "RUF003"]
+"tests/test_bot.py" = ["RUF001"]
 
 [tool.mypy]
 python_version = "3.13"

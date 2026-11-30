@@ -1,0 +1,12 @@
+.env
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+state.db
+state.db-wal
+state.db-shm
+.superpowers/
+docs/plans/

@@ -66,6 +66,37 @@ def test_blank_api_key_becomes_none():
     assert cfg.openai_api_key is None
 
 
+def test_audio_dir_defaults_next_to_the_database():
+    cfg = load_config(BASE)
+    assert cfg.audio_dir is None
+    assert cfg.audio_path == Path("/tmp/audio")
+
+
+def test_audio_dir_is_taken_from_the_environment():
+    cfg = load_config(BASE | {"AUDIO_DIR": "/srv/voice"})
+    assert cfg.audio_path == Path("/srv/voice")
+
+
+def test_blank_audio_dir_falls_back_to_the_default():
+    cfg = load_config(BASE | {"AUDIO_DIR": "   "})
+    assert cfg.audio_path == Path("/tmp/audio")
+
+
+def test_audio_dir_inside_the_vault_is_an_error():
+    with pytest.raises(ConfigError, match="vault"):
+        load_config(BASE | {"AUDIO_DIR": "/tmp/vault/assets"})
+
+
+def test_audio_dir_equal_to_the_vault_is_an_error():
+    with pytest.raises(ConfigError, match="vault"):
+        load_config(BASE | {"AUDIO_DIR": "/tmp/vault"})
+
+
+def test_default_audio_dir_inside_the_vault_is_an_error():
+    with pytest.raises(ConfigError, match="vault"):
+        load_config(BASE | {"DB_PATH": "/tmp/vault/state/state.db"})
+
+
 def test_paths_are_path_objects():
     cfg = load_config(BASE)
     assert cfg.vault_path == Path("/tmp/vault")

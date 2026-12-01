@@ -18,14 +18,22 @@ class Config:
     vault_path: Path
     db_path: Path
     openai_api_key: str | None = field(default=None, repr=False)
+    # Каталог записей. None означает «рядом с базой»; важно только то, что он
+    # вне vault: внутри его втянул бы в историю либо бот, либо автокоммит
+    # obsidian-git на маке, а решение владельца — аудио в репозиторий не коммитить.
+    audio_dir: Path | None = None
     inbox_dir: str = "Inbox"
     concepts_dir: str = "Concepts"
     maps_dir: str = "Maps"
-    assets_dir: str = "assets"
     git_author_name: str = "tg-obsidian-bot"
     git_author_email: str = "bot@localhost"
     max_links_per_note: int = 5
     asr_model: str = "gpt-transcribe"
+
+    @property
+    def audio_path(self) -> Path:
+        """Каталог записей: заданный явно или подкаталог рядом с файлом базы."""
+        return self.audio_dir if self.audio_dir is not None else self.db_path.parent / "audio"
 
 
 def _required(env: Mapping[str, str], key: str) -> str:
@@ -51,10 +59,17 @@ def load_config(env: Mapping[str, str]) -> Config:
     vault = Path(_required(env, "VAULT_PATH"))
     db = Path(_required(env, "DB_PATH"))
     api_key = (env.get("OPENAI_API_KEY") or "").strip() or None
-    return Config(
+    raw_audio = (env.get("AUDIO_DIR") or "").strip()
+    cfg = Config(
         tg_token=token,
         allowed_chat_ids=chat_ids,
         vault_path=vault,
         db_path=db,
         openai_api_key=api_key,
+        audio_dir=Path(raw_audio) if raw_audio else None,
     )
+    # Проверка структурная, а не стилистическая: внутри vault запись рано или поздно
+    # окажется в истории репозитория заметок, и отменить это уже нельзя.
+    if cfg.audio_path.resolve().is_relative_to(cfg.vault_path.resolve()):
+        raise ConfigError(f"каталог записей внутри vault: {cfg.audio_path}")
+    return cfg

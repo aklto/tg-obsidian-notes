@@ -11,7 +11,8 @@
 сообщение в RECEIVED с пустым ``transcript``, и проход восстановления повторяет
 попытку; после ``ASR_MAX_ATTEMPTS`` неудач в TRANSCRIBED пишется пустая строка, то
 есть заметка с ``asr_failed: true``. Сообщение не теряется ни в одном из вариантов.
-Аудио сохраняется в момент приёма, раньше всего остального.
+Запись сохраняется в момент приёма, раньше всего остального, в каталог вне vault:
+в репозиторий заметок она не попадает ни при успехе, ни при сбое.
 Обогащение появится позже и встанет в промежуток, не меняя остального.
 
 Каждый переход записывается в Store до начала следующего шага, поэтому процесс,
@@ -74,8 +75,11 @@ log = logging.getLogger(__name__)
 _LINKS_SECTION = re.compile(r"\n## Связанное\n((?:- \[\[.+?\]\]\n?)+)\Z")
 _LINK_LINE = re.compile(r"^- \[\[(.+?)\]\]$", re.MULTILINE)
 
-_AUDIO_SUFFIXES = frozenset({".ogg", ".oga", ".opus", ".mp3", ".m4a", ".wav", ".flac", ".aac"})
-_DEFAULT_SUFFIX = ".ogg"
+_AUDIO_SUFFIXES = frozenset(
+    {".ogg", ".oga", ".opus", ".mp3", ".m4a", ".wav", ".flac", ".aac", ".webm"}
+)
+# Незнакомое расширение не переписывается в .ogg: имя не должно врать о содержимом.
+_NEUTRAL_SUFFIX = ".bin"
 # Язык подсказывается движку и записывается в заметку одним значением: Transcript.lang
 # при подсказке повторяет её, а без подсказки равен "auto", что во frontmatter не годится.
 _NOTE_LANG = "ru"
@@ -182,23 +186,27 @@ class Pipeline:
         )
 
     def submit_voice(self, chat_id: int, message_id: int, ogg_path: Path) -> bool:
-        """Копирует аудио в vault/assets и ставит сообщение в очередь.
+        """Сохраняет запись вне vault и ставит сообщение в очередь.
 
         Копия делается раньше всего прочего и через временное имя: оборванное
         копирование не должно остаться файлом, который повторный приём примет за целый.
+        Порядок обязателен: строка в базе появляется только после того, как запись
+        лежит на диске, поэтому бот не может подтвердить голосовое, которого у него нет.
+
+        В базе хранится имя файла, а не путь: каталог записей задаётся настройкой
+        и может переехать, а привязка к сообщению от этого не зависит.
         """
-        assets = self._cfg.vault_path / self._cfg.assets_dir
-        assets.mkdir(parents=True, exist_ok=True)
+        directory = self._cfg.audio_path
+        directory.mkdir(parents=True, exist_ok=True)
         suffix = ogg_path.suffix.lower()
         if suffix not in _AUDIO_SUFFIXES:
-            suffix = _DEFAULT_SUFFIX
-        target = assets / f"voice_{chat_id}_{message_id}{suffix}"
+            suffix = _NEUTRAL_SUFFIX
+        target = directory / f"voice_{chat_id}_{message_id}{suffix}"
         if not target.exists():
             partial = target.with_name(target.name + ".part")
             shutil.copy2(ogg_path, partial)
             partial.replace(target)
-        rel = str(target.relative_to(self._cfg.vault_path))
-        return self._store.add_message(chat_id, message_id, audio_path=rel)
+        return self._store.add_message(chat_id, message_id, audio_path=target.name)
 
     def duration_matches(self, path: Path, declared_s: float) -> bool:
         """Совпадает ли длина скачанного файла с заявленной Telegram.
@@ -335,7 +343,7 @@ class Pipeline:
         try:
             with tempfile.TemporaryDirectory() as tmp:
                 wav = Path(tmp) / "audio.wav"
-                convert_to_wav16k(self._cfg.vault_path / rel, wav)
+                convert_to_wav16k(self._cfg.audio_path / rel, wav)
                 transcript = self._asr.transcribe(wav, lang_hint=_NOTE_LANG)
         except AudioError as exc:
             return self._asr_gave_up(msg, f"запись не читается: {exc}")
@@ -508,7 +516,7 @@ class Pipeline:
                 links=links,
                 asr=msg.enrichment,
                 asr_failed=asr_failed,
-                audio_rel=msg.audio_path,
+                audio_file=msg.audio_path,
                 forwarded_from=msg.forwarded_from,
             )
             path, digest = write_note(
@@ -540,8 +548,8 @@ class Pipeline:
         # первым идёт остановка, вторым — общий повтор.
         try:
             self._git.fetch_and_fast_forward()
-            paths = [rel] + ([msg.audio_path] if msg.audio_path else [])
-            self._git.commit_paths(paths, f"Add note: {rel}")
+            # Запись не коммитится никогда: в коммит уходит только заметка.
+            self._git.commit_paths([rel], f"Add note: {rel}")
             self._git.push()
         except InvariantViolation as exc:
             self._halted = True

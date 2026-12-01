@@ -106,7 +106,7 @@ def test_render_note_omits_empty_sections():
     assert "![[" not in text
 
 
-def test_render_note_marks_asr_failure_and_embeds_audio():
+def test_render_note_marks_asr_failure_and_names_the_recording_without_embedding_it():
     text = render_note(
         NoteContent(
             title="t",
@@ -116,11 +116,14 @@ def test_render_note_marks_asr_failure_and_embeds_audio():
             tg_message_id=1,
             lang="ru",
             asr_failed=True,
-            audio_rel="assets/voice_1_1.ogg",
+            audio_file="voice_1_1.ogg",
         )
     )
     assert "asr_failed: true" in text
-    assert "![[assets/voice_1_1.ogg]]" in text
+    assert "audio_file: voice_1_1.ogg" in text
+    # Вложения нет: файла на маке не существует, Obsidian показал бы битую ссылку.
+    assert "![[" not in text
+    assert "voice_1_1.ogg" in text.split("---", 2)[2]
 
 
 def test_render_note_records_forward_source():

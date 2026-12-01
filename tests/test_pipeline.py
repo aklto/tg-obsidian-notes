@@ -681,7 +681,8 @@ def test_voice_message_becomes_note_with_transcript(env: Env, tmp_path: Path) ->
     assert "asr: gpt-transcribe" in text
     assert "asr_failed" not in text
     assert "- [[Docker]]" in text
-    assert "![[assets/voice_1_200.ogg]]" in text
+    assert "audio_file: voice_1_200.ogg" in text
+    assert "![[" not in text
     assert asr.calls == 1
 
 
@@ -740,9 +741,10 @@ def test_asr_failure_still_creates_note_with_audio(env: Env, tmp_path: Path) -> 
     assert result.note_rel is not None
     text = (cfg.vault_path / result.note_rel).read_text(encoding="utf-8")
     assert "asr_failed: true" in text
-    assert "asr:" not in text.replace("asr_failed:", "")
-    assert "![[assets/" in text
-    assert list((cfg.vault_path / "assets").glob("*.ogg"))
+    assert "asr:" not in text.replace("asr_failed:", "").replace("audio_file:", "")
+    assert "![[" not in text
+    assert "voice_1_200.ogg" in text
+    assert list(cfg.audio_path.glob("*.ogg"))
 
 
 def test_asr_failure_leaves_the_message_received_and_is_retried(
@@ -828,7 +830,7 @@ def test_audio_error_during_conversion_also_yields_note_with_audio(
     assert result.state is State.COMMITTED
     assert result.asr_failed is True
     assert asr.calls == 0
-    assert list((cfg.vault_path / "assets").glob("*.ogg"))
+    assert list(cfg.audio_path.glob("*.ogg"))
 
 
 def test_missing_asr_engine_still_saves_audio_note(env: Env, tmp_path: Path) -> None:
@@ -840,36 +842,73 @@ def test_missing_asr_engine_still_saves_audio_note(env: Env, tmp_path: Path) -> 
     assert result.asr_failed is True
 
 
-def test_asr_failure_commits_both_note_and_audio(env: Env, tmp_path: Path) -> None:
+def _committed_paths(cfg: Config) -> list[str]:
+    return subprocess.run(
+        ["git", "-c", "core.quotepath=off", "show", "--name-only", "--format=", "HEAD"],
+        cwd=cfg.vault_path,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.splitlines()
+
+
+def test_asr_failure_commits_the_note_and_not_the_recording(env: Env, tmp_path: Path) -> None:
     cfg, store, index, git = env
     pipe = Pipeline(cfg, store, index, git, asr=StubAsr(AsrError("boom")))
     pipe.submit_voice(1, 200, _tone(tmp_path / "voice.ogg"))
     for _ in range(ASR_MAX_ATTEMPTS):
         pipe.drive(1, 200)
-    changed = subprocess.run(
-        ["git", "-c", "core.quotepath=off", "show", "--name-only", "--format=", "HEAD"],
-        cwd=cfg.vault_path,
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout.splitlines()
-    assert any(p.startswith("Inbox/") for p in changed)
-    assert any(p.startswith("assets/") for p in changed)
+    changed = _committed_paths(cfg)
+    assert [p.split("/")[0] for p in changed] == ["Inbox"]
 
 
-def test_successful_voice_commit_also_contains_the_audio(env: Env, tmp_path: Path) -> None:
+def test_successful_voice_commit_contains_only_the_note(env: Env, tmp_path: Path) -> None:
     cfg, store, index, git = env
     pipe = Pipeline(cfg, store, index, git, asr=_ok())
     pipe.submit_voice(1, 200, _tone(tmp_path / "voice.ogg"))
     pipe.drive(1, 200)
-    changed = subprocess.run(
-        ["git", "-c", "core.quotepath=off", "show", "--name-only", "--format=", "HEAD"],
+    assert [p.split("/")[0] for p in _committed_paths(cfg)] == ["Inbox"]
+
+
+def test_recording_lives_outside_the_vault_and_git_never_sees_it(
+    env: Env, tmp_path: Path
+) -> None:
+    cfg, store, index, git = env
+    pipe = Pipeline(cfg, store, index, git, asr=_ok())
+    pipe.submit_voice(1, 200, _tone(tmp_path / "voice.ogg"))
+    pipe.drive(1, 200)
+    saved = list(cfg.audio_path.iterdir())
+    assert [p.name for p in saved] == ["voice_1_200.ogg"]
+    assert not cfg.audio_path.resolve().is_relative_to(cfg.vault_path.resolve())
+    # Ни закоммичено, ни даже видно git как неотслеживаемое.
+    status = subprocess.run(
+        ["git", "status", "--porcelain"],
         cwd=cfg.vault_path,
         check=True,
         capture_output=True,
         text=True,
-    ).stdout.splitlines()
-    assert sorted(p.split("/")[0] for p in changed) == ["Inbox", "assets"]
+    ).stdout
+    assert status == ""
+    tracked = subprocess.run(
+        ["git", "ls-files"], cwd=cfg.vault_path, check=True, capture_output=True, text=True
+    ).stdout
+    assert ".ogg" not in tracked
+
+
+def test_recording_is_persisted_before_the_row_exists(
+    env: Env, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg, store, index, git = env
+    pipe = Pipeline(cfg, store, index, git, asr=_ok())
+
+    def refuse(*_a: object, **_k: object) -> bool:
+        raise RuntimeError("база недоступна")
+
+    monkeypatch.setattr(store, "add_message", refuse)
+    with pytest.raises(RuntimeError):
+        pipe.submit_voice(1, 200, _tone(tmp_path / "voice.ogg"))
+    assert (cfg.audio_path / "voice_1_200.ogg").is_file()
+    assert store.get(1, 200) is None
 
 
 def test_unexpected_asr_exception_is_not_swallowed_and_audio_survives(
@@ -880,7 +919,7 @@ def test_unexpected_asr_exception_is_not_swallowed_and_audio_survives(
     pipe.submit_voice(1, 200, _tone(tmp_path / "voice.ogg"))
     with pytest.raises(KeyError):
         pipe.drive(1, 200)
-    assert list((cfg.vault_path / "assets").glob("*.ogg"))
+    assert list(cfg.audio_path.glob("*.ogg"))
     stored = store.get(1, 200)
     assert stored is not None
     assert stored.state is State.RECEIVED
@@ -893,7 +932,7 @@ def test_submit_voice_saves_audio_and_is_idempotent(env: Env, tmp_path: Path) ->
     ogg = _tone(tmp_path / "voice.ogg")
     assert pipe.submit_voice(1, 200, ogg) is True
     assert pipe.submit_voice(1, 200, ogg) is False
-    saved = list((cfg.vault_path / "assets").iterdir())
+    saved = list(cfg.audio_path.iterdir())
     assert [p.name for p in saved] == ["voice_1_200.ogg"]
     assert saved[0].read_bytes() == ogg.read_bytes()
 
@@ -902,7 +941,7 @@ def test_submit_voice_leaves_no_partial_file_behind(env: Env, tmp_path: Path) ->
     cfg, store, index, git = env
     pipe = Pipeline(cfg, store, index, git, asr=_ok())
     pipe.submit_voice(1, 200, _tone(tmp_path / "voice.ogg"))
-    assert [p.name for p in (cfg.vault_path / "assets").iterdir()] == ["voice_1_200.ogg"]
+    assert [p.name for p in cfg.audio_path.iterdir()] == ["voice_1_200.ogg"]
 
 
 def test_submit_voice_keeps_a_known_audio_extension_and_normalises_unknown(
@@ -915,8 +954,9 @@ def test_submit_voice_keeps_a_known_audio_extension_and_normalises_unknown(
     odd.write_bytes(src.read_bytes())
     pipe.submit_voice(1, 1, src)
     pipe.submit_voice(1, 2, odd)
-    names = sorted(p.name for p in (cfg.vault_path / "assets").iterdir())
-    assert names == ["voice_1_1.mp3", "voice_1_2.ogg"]
+    names = sorted(p.name for p in cfg.audio_path.iterdir())
+    # Незнакомое расширение становится нейтральным, а не выдаёт себя за .ogg.
+    assert names == ["voice_1_1.mp3", "voice_1_2.bin"]
 
 
 def test_duration_matches_accepts_exact_and_rounded(env: Env, tmp_path: Path) -> None:

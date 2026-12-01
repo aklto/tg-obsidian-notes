@@ -84,6 +84,7 @@ _NON_STRING_LIKE = re.compile(
 # json.dumps не экранирует эти символы, но YAML 1.1 считает их переводами строки,
 # поэтому внутри кавычек они всё равно способны разорвать значение.
 _YAML_BREAKS = {"\u0085": "\\u0085", "\u2028": "\\u2028", "\u2029": "\\u2029"}
+_AUDIO_NOTICE = "Аудиозапись `{name}` осталась на Pi и в vault не синхронизируется."
 
 
 @dataclass(frozen=True)
@@ -99,7 +100,10 @@ class NoteContent:
     aliases: tuple[str, ...] = field(default=())
     asr: str | None = None
     asr_failed: bool = False
-    audio_rel: str | None = None
+    # Имя файла записи, не путь внутри vault: запись лежит вне vault и в заметку
+    # попадает только именем. Вложение `![[...]]` здесь было бы ложью — на маке
+    # этого файла нет, и Obsidian показал бы неразрешённую ссылку.
+    audio_file: str | None = None
     forwarded_from: str | None = None
 
 
@@ -173,6 +177,8 @@ def render_note(content: NoteContent) -> str:
         head.append(f"asr: {_yaml_scalar(content.asr)}")
     if content.asr_failed:
         head.append("asr_failed: true")
+    if content.audio_file:
+        head.append(f"audio_file: {_yaml_scalar(content.audio_file)}")
     if content.forwarded_from:
         head.append(f"forwarded_from: {_yaml_scalar(content.forwarded_from)}")
     if content.aliases:
@@ -185,8 +191,8 @@ def render_note(content: NoteContent) -> str:
     if content.body:
         parts.append(content.body)
         parts.append("")
-    if content.audio_rel:
-        parts.append(f"![[{content.audio_rel}]]")
+    if content.audio_file:
+        parts.append(_AUDIO_NOTICE.format(name=_one_line(content.audio_file)))
         parts.append("")
     if content.links:
         parts.append("## Связанное")

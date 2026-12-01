@@ -168,3 +168,11 @@ def test_concept_names_are_sorted(store: Store):
     store.bump_concept("Яблоко", "Inbox/a.md")
     store.bump_concept("Авокадо", "Inbox/b.md")
     assert store.concept_names() == ["Авокадо", "Яблоко"]
+
+
+def test_concept_names_puts_the_most_mentioned_first(store: Store) -> None:
+    store.bump_concept("Редкий", "Inbox/a.md")
+    for _ in range(3):
+        store.bump_concept("Частый", "Inbox/b.md")
+    assert store.concept_names()[0] == "Частый"
+    assert store.concept_names(limit=1) == ["Частый"]

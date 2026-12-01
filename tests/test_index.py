@@ -193,3 +193,13 @@ def test_nfd_text_matches_an_nfc_note(tmp_path: Path) -> None:
     nfd = unicodedata.normalize("NFD", "про йогу по утрам")
     assert nfd != "про йогу по утрам"
     assert index.find_mentions(nfd, limit=5) == ["Йога"]
+
+
+def test_dotfiles_do_not_become_index_entries(tmp_path: Path) -> None:
+    """Временный файл от убитой записи не должен стать целью ссылки."""
+    (tmp_path / "Inbox").mkdir()
+    (tmp_path / "Inbox" / "Docker.md").write_text("# Docker\n", encoding="utf-8")
+    (tmp_path / "Inbox" / ".tmp-abc123.md").write_text("# tmp\n", encoding="utf-8")
+    index = VaultIndex(tmp_path)
+    index.rebuild()
+    assert {e.title for e in index.entries()} == {"Docker"}

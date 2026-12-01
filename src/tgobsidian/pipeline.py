@@ -126,27 +126,32 @@ _CONCEPT_EXPLICIT = frozenset('[]/\\#|^:?*"<>')
 _OBSIDIAN_COMMENT = "%%"
 
 
-def _unsafe_char(ch: str) -> bool:
-    """Символ, недопустимый в имени заметки-концепта.
+def _unprintable_char(ch: str) -> bool:
+    """Управляющий, форматирующий, суррогат, неназначенный или нестандартный пробел.
 
-    Проверка по категориям Unicode, а не перечислением кодпоинтов: перечисление уже
-    дважды оказалось неполным. Категория C* — управляющие, форматирующие, суррогаты,
-    неназначенные и приватные; Z* кроме обычного пробела — прочие пробелы и
-    разделители строк и абзацев.
+    Категория C* — управляющие, форматирующие, суррогаты, неназначенные, приватные.
+    Z* кроме обычного пробела — прочие пробелы и разделители строк и абзацев.
 
-    Главный случай — одиночный суррогат. json.loads его принимает, а write_text
-    бросает на нём UnicodeEncodeError, и это ValueError, а НЕ OSError: ни один
-    except в конвейере его не ловит, сообщение выходит в широкий перехват resume_all
-    и повторяется вечно без уведомления владельца. То есть ответ модели мог бы
-    заклинить одно сообщение навсегда.
-
-    Второй случай — невидимые символы. Нулевой пробел внутри "Redis" даёт файл,
+    Проверка по категориям, а не перечислением кодпоинтов: перечисление уже дважды
+    оказалось неполным. Главный случай — одиночный суррогат. json.loads его
+    принимает, а write_text бросает на нём UnicodeEncodeError, и это ValueError, а
+    НЕ OSError: ни один except в конвейере его не ловит, сообщение выходит в широкий
+    перехват resume_all и повторяется вечно без уведомления владельца. Второй
+    случай — невидимые символы: нулевой пробел внутри "Redis" даёт файл,
     неотличимый на глаз от настоящего, то есть две заметки об одном и том же.
     """
-    if ch in _CONCEPT_EXPLICIT:
-        return True
     category = unicodedata.category(ch)
     return category.startswith("C") or (category.startswith("Z") and ch != " ")
+
+
+def _unsafe_char(ch: str) -> bool:
+    """То же плюс символы, недопустимые в имени файла и в тексте вики-ссылки.
+
+    Разделение не косметическое: заголовок живёт в теле заметки, и «Что такое
+    Redis?» в нём законен, а имя концепта становится И именем файла, И текстом
+    ссылки, поэтому для него набор строже.
+    """
+    return ch in _CONCEPT_EXPLICIT or _unprintable_char(ch)
 
 
 # Границы выбраны на глаз, а не измерением, и это безопасно: заголовок не участвует в
@@ -158,6 +163,14 @@ _TITLE_MAX = 80
 # Больше пятидесяти имён в промпте — это уже десятки тысяч токенов на вызов, и
 # модель начинает выбирать хуже, а не лучше.
 _CANDIDATE_LIMIT = 50
+
+# Имя заметки бота начинается с даты, и при сортировке по заголовку даты идут раньше
+# любой буквы. Без этого признака содержательные заметки владельца вытесняются из
+# шортлиста за пару дней работы.
+_BOT_NAME = re.compile(r"^\d{4}-\d{2}-\d{2} \d{4} ")
+# Концептов со временем становится много, а в промпт они уезжают целиком. Срез нужен
+# такой же, как у кандидатов.
+_CONCEPT_LIMIT = 50
 
 
 class _DiskFullError(Exception):
@@ -177,6 +190,10 @@ class Result:
     error: str | None = None
     halted: bool = False
     asr_failed: bool = False
+    # Обогащение испробовано и не удалось: заметка создана с детерминированными
+    # заголовком и связями. Отдельный флаг, потому что иначе отличить это от
+    # «модель не нашла связей» нельзя — last_error обнуляется переходом в NOTED.
+    enrich_failed: bool = False
     # Распознавание не удалось, но попытки не исчерпаны: заметки ещё нет и ответ
     # обязан говорить «отложена», а не «не удалась».
     asr_deferred: bool = False
@@ -358,6 +375,9 @@ class Pipeline:
 
         links: tuple[str, ...] = ()
         concept_paths: tuple[str, ...] = ()
+        # Инициализация здесь, рядом с остальными: сообщение в COMMITTED или FAILED
+        # не заходит ни в одну из ветвей ниже, а в итоговый Result попадает.
+        enrich_failed = False
         if msg.state in (State.RECEIVED, State.TRANSCRIBED, State.ENRICHED):
             if not msg.transcript and not msg.audio_path:
                 return self._fail(msg, "нет транскрипта")
@@ -365,15 +385,27 @@ class Pipeline:
                 # Внутри try: сбой чтения vault при сборке кандидатов — это OSError,
                 # и он должен откладывать сообщение, а не ронять проход.
                 msg = self._enrich(msg)
+                # Признак запоминается сразу: после _write состояние уже NOTED, а
+                # last_error обнулён, и отличить «модель не ответила» от «модель не
+                # нашла связей» будет нечем.
+                enrich_failed = (
+                    self._enricher is not None
+                    and msg.state is State.ENRICHED
+                    and msg.enrichment is None
+                )
                 msg, links, concept_paths = self._write(msg)
             except _DiskFullError as exc:
                 return self._fail(msg, str(exc), disk_full=True)
             except OSError as exc:
-                return self._retry_later(msg, f"не удалось записать заметку: {exc}")
+                return self._retry_later(
+                    msg, f"не удалось прочитать vault или записать заметку: {exc}"
+                )
         elif msg.state is State.NOTED:
             links = self._links_in(msg.note_path)
-            # Заметки-концепты этого сообщения уже созданы на прошлом проходе, если он
-            # доходил до записи; повторять нечего.
+            # Файл концепта мог быть записан на прошлом проходе, который не дошёл до
+            # коммита: один сбой fetch, и без этой строки файл останется вне git
+            # навсегда, потому что следующее упоминание увидит target.exists().
+            concept_paths = self._own_concept_paths(msg)
 
         git_failed = False
         if msg.state is State.NOTED:
@@ -386,6 +418,7 @@ class Pipeline:
             error=msg.last_error,
             halted=self._halted and msg.state is State.NOTED,
             asr_failed=_asr_failed(msg),
+            enrich_failed=enrich_failed,
             chat_id=msg.chat_id,
             message_id=msg.message_id,
             attempts=msg.attempts,
@@ -394,24 +427,41 @@ class Pipeline:
         )
 
     def _enrich_inputs(self, transcript: str) -> tuple[list[str], list[str]]:
-        """Кандидаты для модели и уже известные концепты.
+        """Кандидаты для модели и известные концепты.
 
         Настоящего отбора по смыслу здесь нет: сначала дословные совпадения, затем
-        остальные заголовки по алфавиту до лимита. На нынешнем объёме в промпт
-        попадает весь vault, и это точно; после пятидесяти заметок обрезка станет
-        произвольной, и тогда понадобится настоящий retrieval. Не считать это
-        решённым.
+        остальные имена. Порядок внутри остатка не алфавитный, а «сначала названное
+        человеком»: имя заметки бота начинается с даты, и алфавит вытеснял бы из
+        шортлиста именно то, ради чего фаза 3 существует.
+
+        Дальше лимита список обрезается, и на объёме больше пятидесяти заметок обрезка
+        произвольна: часть кандидатов модель просто не увидит. Полноценный отбор по
+        смыслу (эмбеддинги) — отдельная фаза, здесь его нет. Не считать решённым.
+
+        Алиасы отдаются наравне с заголовками: у заметки бота заголовок — транслитный
+        слаг, а алиас несёт человеческое название, и без него модель не понимает, о
+        чём заметка. Ответ с алиасом резолвится правильно, потому что validate_links
+        приводит алиас к заголовку заметки.
         """
         self._index.rebuild()
-        exact = self._index.find_mentions(transcript, limit=_CANDIDATE_LIMIT)
-        candidates = list(exact)
-        for entry in sorted(self._index.entries(), key=lambda e: e.title):
-            if len(candidates) >= _CANDIDATE_LIMIT:
-                break
-            if entry.title not in candidates:
-                candidates.append(entry.title)
-        # Без списочного выражения: ruff ловит бесполезную копию правилом C416.
-        return candidates, self._store.concept_names()
+        candidates: list[str] = []
+
+        def add(name: str) -> None:
+            if name and name not in candidates and len(candidates) < _CANDIDATE_LIMIT:
+                candidates.append(name)
+
+        for name in self._index.find_mentions(transcript, limit=_CANDIDATE_LIMIT):
+            add(name)
+
+        entries = sorted(self._index.entries(), key=lambda e: e.title)
+        human = [e for e in entries if not _BOT_NAME.match(e.title)]
+        bot = [e for e in entries if _BOT_NAME.match(e.title)]
+        for entry in (*human, *bot):
+            add(entry.title)
+            for alias in entry.aliases:
+                add(alias)
+
+        return candidates, self._store.concept_names(limit=_CONCEPT_LIMIT)
 
     def _enrich(self, msg: Message) -> Message:
         """Одна попытка. ENRICHED значит «пробовали», а не «удалось».
@@ -439,8 +489,13 @@ class Pipeline:
             # Нечего обогащать: пустой или пробельный транскрипт — это сбой
             # распознавания, и вызов модели стоил бы денег ради пустого ответа.
             return msg
+        # Сборка входа — ВНЕ try, и это важно в обе стороны. Её OSError должен
+        # откладывать сообщение (drive его ловит), иначе мигнувший диск стоил бы
+        # заметке обогащения навсегда. И наоборот: внутри try остаётся только то,
+        # после чего повторный платный вызов недопустим, поэтому OSError из самого
+        # вызова модели больше не пробрасывается — запрос уже оплачен.
+        candidates, concepts = self._enrich_inputs(transcript)
         try:
-            candidates, concepts = self._enrich_inputs(transcript)
             result = self._enricher.enrich(transcript, candidates, concepts)
             payload = json.dumps(
                 {
@@ -450,17 +505,10 @@ class Pipeline:
                 },
                 ensure_ascii=False,
             )
-        except OSError:
-            # Пробрасывается нарочно: сбой чтения vault при сборке кандидатов —
-            # поправимое внешнее условие, и drive обязан отложить сообщение, а не
-            # потерять обогащение навсегда. Перехват здесь лишил бы сообщение
-            # обогащения после мигнувшего диска, и это был бы регресс решения,
-            # принятого в прошлом раунде.
-            raise
         except Exception as exc:
             # Уровень зависит от того, чей это сбой. EnrichError — отказ провайдера,
-            # дело житейское. Всё остальное пришло из нашего кода: подготовки входа
-            # или сериализации, — и будет повторяться на каждом сообщении, а в
+            # дело житейское. Всё остальное пришло из нашего кода или из реализации
+            # Enricher — и будет повторяться на каждом сообщении, а в
             # Result не попадёт, потому что _write обнулит last_error. Для такого
             # WARNING мало: ERROR виден в `journalctl -p err` и в grep по журналу.
             level = logging.WARNING if isinstance(exc, EnrichError) else logging.ERROR
@@ -754,7 +802,15 @@ class Pipeline:
                 self._cfg.vault_path, self._cfg.inbox_dir, filename, render_note(content)
             )
             rel = str(path.relative_to(self._cfg.vault_path))
-            concept_paths = self._materialize_concepts(msg, enriched.new_concepts, rel)
+            concept_paths = self._materialize_concepts(
+                msg,
+                # Только то, что реально попало в заметку: иначе концепт получает
+                # упоминание и файл, а ссылки на него нет ни в одной заметке —
+                # висячий узел графа, и порог срабатывает по заметкам, которые этот
+                # концепт не упоминают.
+                tuple(name for name in enriched.new_concepts if name in links),
+                rel,
+            )
 
         # attempts обнуляется на каждом удачном шаге: счётчик означает «неудач подряд
         # на текущем шаге», иначе порог уведомления срабатывал бы от суммы по разным шагам.
@@ -817,19 +873,40 @@ class Pipeline:
     def _own_concept_paths(self, msg: Message) -> tuple[str, ...]:
         """Пути файлов концептов, которые этот ответ модели мог создать.
 
-        Нужен только на подхвате: закрывает окно между записью файла концепта и
-        переходом в NOTED. Имена читаются из сохранённого ответа, а не из таблицы
-        концептов, потому что в таблице нет связи «концепт — сообщение», а в ответе
-        есть. Возвращаются только существующие файлы.
+        Имена читаются из сохранённого JSON напрямую, БЕЗ validate_enrichment: та
+        разделяет концепты на существующие и новые, и как только индекс узнаёт про
+        созданный Concepts/<Имя>.md, имя уезжает в links, а список новых пустеет.
+        Прежняя версия поэтому работала только пока индекс случайно устарел, и одного
+        мигнувшего fetch хватало, чтобы файл остался вне git навсегда.
+
+        Возвращаются только существующие файлы. Коммит уже закоммиченного файла
+        безвреден: commit_paths проверяет diff --cached и выходит, когда нечего
+        коммитить.
         """
-        enriched = validate_enrichment(
-            msg.enrichment, self._index, self._cfg.max_links_per_note
-        )
+        if not msg.enrichment:
+            return ()
+        try:
+            data = json.loads(msg.enrichment)
+        except Exception:
+            return ()
+        if not isinstance(data, dict):
+            return ()
+        raw_names = data.get("new_concepts")
+        if not isinstance(raw_names, list):
+            return ()
         paths: list[str] = []
-        for name in enriched.new_concepts:
+        for raw in raw_names:
+            if not isinstance(raw, str):
+                continue
+            name = _concept_name_or_none(raw)
+            if name is None:
+                continue
             candidate = self._cfg.vault_path / self._cfg.concepts_dir / f"{name}.md"
-            if candidate.is_file():
-                paths.append(str(candidate.relative_to(self._cfg.vault_path)))
+            if not candidate.is_file():
+                continue
+            rel = str(candidate.relative_to(self._cfg.vault_path))
+            if rel not in paths:
+                paths.append(rel)
         return tuple(paths)
 
     def _commit_and_push(
@@ -1001,6 +1078,12 @@ def _title_or_none(value: object) -> str | None:
     # стал бы настоящей ссылкой на другую заметку, которой владелец не просил.
     cleaned = unicodedata.normalize("NFC", value).replace("[[", "").replace("]]", "")
     collapsed = " ".join(cleaned.split())
+    # Невидимое и управляющее отбрасывается целиком: NUL делает заметку бинарной для
+    # git, то есть диффов по ней больше не будет ни на Pi, ни на маке, а нулевой
+    # пробел даёт заголовок и алиас, которых не видно глазом. str.split() их не
+    # убирает — для него это не пробелы.
+    if any(_unprintable_char(ch) for ch in collapsed):
+        return None
     if not _TITLE_MIN <= len(collapsed) <= _TITLE_MAX:
         return None
     return collapsed

@@ -91,6 +91,13 @@ def load_config(env: Mapping[str, str]) -> Config:
         raise ConfigError(
             f"LLM_TIMEOUT_S должен быть положительным числом, получено {raw_timeout!r}"
         )
+    raw_links = (env.get("MAX_LINKS_PER_NOTE") or "").strip()
+    try:
+        max_links = int(raw_links) if raw_links else Config.max_links_per_note
+    except ValueError as exc:
+        raise ConfigError(f"MAX_LINKS_PER_NOTE не целое: {raw_links!r}") from exc
+    if max_links < 0:
+        raise ConfigError(f"MAX_LINKS_PER_NOTE не может быть отрицательным: {max_links}")
     cfg = Config(
         tg_token=token,
         allowed_chat_ids=chat_ids,
@@ -101,6 +108,7 @@ def load_config(env: Mapping[str, str]) -> Config:
         vault_name=vault_name,
         llm_model=llm_model,
         llm_timeout_s=llm_timeout,
+        max_links_per_note=max_links,
     )
     # Проверка структурная, а не стилистическая: внутри vault запись рано или поздно
     # окажется в истории репозитория заметок, и отменить это уже нельзя.

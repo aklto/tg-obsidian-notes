@@ -138,6 +138,11 @@ def _compose(result: Result, uri: str | None, secrets: Iterable[str]) -> str:
             lines.append(
                 "Расшифровка не удалась. Запись сохранена на Pi, в заметке указано её имя."
             )
+        if result.enrich_failed:
+            lines.append(
+                "Заголовок и связи — без модели: она не ответила. Это не влияет на "
+                "сохранность заметки."
+            )
         if result.links:
             lines.append("Связи: " + ", ".join(f"[[{x}]]" for x in result.links))
         if uri:

@@ -153,6 +153,12 @@ class VaultIndex:
             rel = path.relative_to(self._vault)
             if any(part in self._ignore for part in rel.parts[:-1]):
                 continue
+            # Точечные имена пропускаются: после SIGKILL от write_note может остаться
+            # временный файл, и без фильтра он станет записью индекса, уедет в
+            # шортлист модели и может быть записан в заметку как [[.tmp-abc123]] —
+            # битая ссылка в закоммиченной заметке навсегда.
+            if path.name.startswith("."):
+                continue
             entries.append(
                 IndexEntry(path=str(rel), title=path.stem, aliases=self._read_aliases(path))
             )

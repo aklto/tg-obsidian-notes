@@ -67,7 +67,11 @@ def main() -> None:
     else:
         log.warning("OPENAI_API_KEY не задан: голосовые будут сохраняться без расшифровки")
     enricher: Enricher | None = None
-    if cfg.openai_api_key:
+    if cfg.llm_model.strip().lower() == "off":
+        # Выключатель нужен для отката к поведению фазы 2 БЕЗ потери распознавания:
+        # отсутствие ключа выключает и то, и другое.
+        log.info("LLM_MODEL=off: обогащение выключено, заметки будут как в фазе 2")
+    elif cfg.openai_api_key:
         enricher = OpenAiEnricher(
             cfg.openai_api_key, model=cfg.llm_model, timeout_s=cfg.llm_timeout_s
         )

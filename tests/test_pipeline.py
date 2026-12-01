@@ -11,6 +11,7 @@ import pytest
 
 from tgobsidian.asr import AsrError, Transcript
 from tgobsidian.audio import AudioError
+from tgobsidian.bot import reply_text
 from tgobsidian.config import Config
 from tgobsidian.enrich import EnrichError, Enrichment
 from tgobsidian.index import VaultIndex
@@ -1948,6 +1949,8 @@ def test_candidates_beyond_exact_matches_are_alphabetical(env: Env) -> None:
 
     Индекс отдаёт записи по пути, а не по заголовку; каталог Archive нарочно ставит
     путь и заголовок в разный порядок, иначе мутация сортировки осталась бы незаметной.
+    Алиас идёт сразу за своим заголовком, а не в конце списка: обрезка по лимиту не
+    должна отрывать имя заметки от того, под которым её знает человек.
     """
     cfg, store, index, git = env
     (cfg.vault_path / "Archive").mkdir()
@@ -1958,7 +1961,7 @@ def test_candidates_beyond_exact_matches_are_alphabetical(env: Env) -> None:
     pipe.submit_text(123456789, 100, "текст без совпадений")
     pipe.drive(123456789, 100)
 
-    assert enricher.candidates == ["Alpha", "Docker", "Zulu"]
+    assert enricher.candidates == ["Alpha", "Docker", "докер", "Zulu"]
 
 
 def test_exact_match_limit_is_passed_through(env: Env) -> None:
@@ -2238,3 +2241,277 @@ def test_adoption_without_concepts_commits_only_the_note(env: Env) -> None:
     files = [line for line in names if line.strip()]
     assert len(files) == 1, files
     assert str(result.note_rel) in files[0]
+
+
+def test_a_concept_file_survives_a_flaky_fetch(env: Env) -> None:
+    """Путь, для которого не нужно ни падения, ни перезапуска.
+
+    Один сбой fetch — и прежняя версия оставляла файл концепта вне git навсегда:
+    на следующем проходе сообщение уже в NOTED, а ветка NOTED отдавала пустой список.
+    """
+    cfg, store, index, git = env
+    enricher = FakeEnricher(Enrichment("Про базы", (), ("PostgreSQL",)))
+    pipe = Pipeline(cfg, store, index, git, enricher=enricher)
+
+    pipe.submit_text(123456789, 100, "ставил базу данных")
+    pipe.drive(123456789, 100)
+
+    pipe.submit_text(123456789, 101, "опять возился с базой")
+    real_ff = git.fetch_and_fast_forward
+    calls = {"n": 0}
+
+    def flaky() -> None:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise GitError("сеть мигнула")
+        real_ff()
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(git, "fetch_and_fast_forward", flaky)
+        pipe.drive(123456789, 101)
+        assert (cfg.vault_path / cfg.concepts_dir / "PostgreSQL.md").is_file()
+        pipe.resume_all()
+
+    untracked = subprocess.run(
+        ["git", "ls-files", "--others", "--exclude-standard"],
+        cwd=cfg.vault_path,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.split()
+    assert untracked == [], f"файл остался вне git: {untracked}"
+
+
+def test_a_concept_file_written_before_a_crash_survives_a_fresh_index(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Тот же сценарий, что прежний тест, но с пересобранным индексом.
+
+    Прежний тест проходил со сломанным кодом только потому, что между падением и
+    подхватом индекс не пересобирался. Одна строка index.rebuild() — ровно там, где
+    её делает __main__ при старте, — его роняла.
+    """
+    cfg, store, index, git = env
+    enricher = FakeEnricher(Enrichment("Про базы", (), ("PostgreSQL",)))
+    pipe = Pipeline(cfg, store, index, git, enricher=enricher)
+
+    pipe.submit_text(123456789, 100, "ставил базу данных")
+    pipe.drive(123456789, 100)
+    pipe.submit_text(123456789, 101, "опять возился с базой")
+
+    real = store.set_state
+
+    def crash_on_noted(*args: object, **kwargs: object) -> None:
+        if State.NOTED in args:
+            raise RuntimeError("убит после записи файлов")
+        real(*args, **kwargs)  # type: ignore[arg-type]
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "set_state", crash_on_noted)
+        with pytest.raises(RuntimeError):
+            pipe.drive(123456789, 101)
+
+    index.rebuild()  # как при старте процесса
+    pipe.drive(123456789, 101)
+
+    tracked = subprocess.run(
+        ["git", "ls-files", cfg.concepts_dir],
+        cwd=cfg.vault_path,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.split()
+    assert tracked, "файл концепта остался вне git"
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "​​​",
+        "\xad\xad\xad",
+        "⁦abc⁩",
+        "ab\u0000c",
+        "Re\ud800dis как заголовок",
+    ],
+)
+def test_validation_refuses_a_title_with_invisible_or_control_characters(
+    env: Env, title: str
+) -> None:
+    """NUL делает заметку бинарной для git, невидимые символы ломают frontmatter."""
+    _cfg, _store, index, _git = env
+    index.rebuild()
+    raw = json.dumps({"title": title, "links": [], "new_concepts": []}, ensure_ascii=False)
+    assert validate_enrichment(raw, index, budget=5).title is None
+
+
+@pytest.mark.parametrize(
+    "title",
+    ["Что такое Redis?", "C# и .NET", "Проект: итоги", 'Цитата "в кавычках"', "A * B"],
+)
+def test_validation_keeps_a_title_a_filename_could_not_carry(env: Env, title: str) -> None:
+    """Для заголовка набор мягче, чем для имени концепта: он не станет именем файла."""
+    _cfg, _store, index, _git = env
+    index.rebuild()
+    raw = json.dumps({"title": title, "links": [], "new_concepts": []}, ensure_ascii=False)
+    assert validate_enrichment(raw, index, budget=5).title == title
+
+
+def test_validation_collapses_real_whitespace_in_a_title(env: Env) -> None:
+    """Перевод строки от модели — не повод терять заголовок.
+
+    Проверка на невидимое идёт по уже сжатой строке, и это решение, а не недосмотр:
+    str.split() настоящие пробельные символы убирает сам, а лишний \\n в ответе
+    модели — случай частый, и отказ от заголовка из-за него был бы тихой потерей
+    качества на каждой заметке. Тест держит это решение явным: в брифе финальной
+    волны такой заголовок стоял в списке отвергаемых, и там он противоречил
+    и коду, и собственному обоснованию правила.
+    """
+    _cfg, _store, index, _git = env
+    index.rebuild()
+    raw = json.dumps(
+        {"title": "Заголовок\nвторая строка", "links": [], "new_concepts": []},
+        ensure_ascii=False,
+    )
+    assert validate_enrichment(raw, index, budget=5).title == "Заголовок вторая строка"
+
+
+def test_an_oserror_from_the_model_does_not_buy_a_second_call(env: Env) -> None:
+    """Запрос уже оплачен, значит повтор недопустим даже для OSError.
+
+    Чужая реализация Enricher может выпустить подкласс OSError из транспорта после
+    оплаченного запроса. Прежний код пробрасывал его в _retry_later, состояние не
+    двигалось, и каждый проход платил снова.
+    """
+    cfg, store, index, git = env
+    enricher = FakeEnricher(error=ConnectionResetError("соединение сброшено"))
+    pipe = Pipeline(cfg, store, index, git, enricher=enricher)
+    pipe.submit_text(123456789, 100, "цветы лучше лампочек")
+
+    pipe.drive(123456789, 100)
+    pipe.resume_all()
+    pipe.drive(123456789, 100)
+    assert enricher.calls == 1
+
+
+def test_the_owner_learns_that_enrichment_failed(env: Env) -> None:
+    """Иначе «модель молчала весь день» неотличимо от «связей не нашлось»."""
+    cfg, store, index, git = env
+    pipe = Pipeline(cfg, store, index, git, enricher=FakeEnricher(error=EnrichError("молчит")))
+    pipe.submit_text(123456789, 100, "цветы лучше лампочек")
+    result = pipe.drive(123456789, 100)
+
+    assert result.state is State.COMMITTED
+    assert result.enrich_failed is True
+    assert "не ответила" in reply_text(result, None)
+
+
+def test_a_successful_enrichment_says_nothing_about_failure(env: Env) -> None:
+    cfg, store, index, git = env
+    pipe = Pipeline(cfg, store, index, git, enricher=FakeEnricher())
+    pipe.submit_text(123456789, 100, "цветы лучше лампочек")
+    result = pipe.drive(123456789, 100)
+    assert result.enrich_failed is False
+    assert "не ответила" not in reply_text(result, None)
+
+
+def test_human_named_notes_are_not_crowded_out_by_bot_dates(env: Env) -> None:
+    """Самый вероятный способ потерять пользу от фазы 3, и он незаметен.
+
+    Имя заметки бота начинается с даты, поэтому по алфавиту даты идут раньше букв.
+    На шестидесяти заметках в шортлист не попадало ни одной содержательной.
+    """
+    cfg, store, index, git = env
+    for i in range(60):
+        name = f"2026-11-02 12{i:02d} zametka-{i}"
+        (cfg.vault_path / "Inbox" / f"{name}.md").write_text(f"# {name}\n", encoding="utf-8")
+    for name in ("Проект", "Рецепты"):
+        (cfg.vault_path / "Inbox" / f"{name}.md").write_text(f"# {name}\n", encoding="utf-8")
+    enricher = FakeEnricher()
+    pipe = Pipeline(cfg, store, index, git, enricher=enricher)
+    pipe.submit_text(123456789, 100, "текст без совпадений")
+    pipe.drive(123456789, 100)
+
+    assert "Проект" in enricher.candidates
+    assert "Рецепты" in enricher.candidates
+    assert "Docker" in enricher.candidates
+
+
+def test_aliases_are_offered_to_the_model(env: Env) -> None:
+    """Спека §5 обещает «имена с алиасами», и без них модель не понимает заметки бота."""
+    cfg, store, index, git = env
+    enricher = FakeEnricher()
+    pipe = Pipeline(cfg, store, index, git, enricher=enricher)
+    pipe.submit_text(123456789, 100, "текст без совпадений")
+    pipe.drive(123456789, 100)
+    # В фикстуре у Inbox/Docker.md есть алиас «докер».
+    assert "докер" in enricher.candidates
+
+
+def test_known_concepts_are_capped(env: Env) -> None:
+    cfg, store, index, git = env
+    for i in range(60):
+        store.bump_concept(f"Концепт{i:03d}", "Inbox/x.md")
+    enricher = FakeEnricher()
+    pipe = Pipeline(cfg, store, index, git, enricher=enricher)
+    pipe.submit_text(123456789, 100, "текст")
+    pipe.drive(123456789, 100)
+    assert len(enricher.concepts) == 50
+
+
+def test_a_concept_dropped_by_the_budget_is_not_counted(env: Env) -> None:
+    """Иначе файл появится без единой ссылки на него — висячий узел графа."""
+    cfg, store, index, git = env
+    for name in ("Redis", "Nginx", "Kafka", "Mongo"):
+        (cfg.vault_path / "Inbox" / f"{name}.md").write_text(f"# {name}\n", encoding="utf-8")
+    index.rebuild()
+    enricher = FakeEnricher(
+        Enrichment(
+            "Про инфраструктуру",
+            ("Docker", "Redis", "Nginx", "Kafka", "Mongo"),
+            ("Выброшенный",),
+        )
+    )
+    pipe = Pipeline(cfg, store, index, git, enricher=enricher)
+    pipe.submit_text(123456789, 100, "про инфраструктуру")
+    result = pipe.drive(123456789, 100)
+
+    assert "Выброшенный" not in result.links
+    assert store.concept_names() == []
+
+
+def test_a_concept_dropped_by_the_merge_budget_is_not_counted(env: Env) -> None:
+    """Та же ветка, но концепт доходит до слияния живым.
+
+    Тест выше её не исполняет: пять связей от модели съедают бюджет уже внутри
+    validate_enrichment, поэтому new_concepts приходит в _write пустым, и срез
+    слияния проверять нечего. Здесь модель связей не предлагает — бюджет
+    validate_enrichment концепт пропускает, — а выбрасывают его дословные
+    совпадения при слиянии, то есть ровно та ветка, ради которой фильтр добавлен.
+    """
+    cfg, store, index, git = env
+    for name in ("Redis", "Nginx", "Kafka", "Mongo"):
+        (cfg.vault_path / "Inbox" / f"{name}.md").write_text(f"# {name}\n", encoding="utf-8")
+    index.rebuild()
+    enricher = FakeEnricher(Enrichment("Про инфраструктуру", (), ("Выброшенный",)))
+    pipe = Pipeline(cfg, store, index, git, enricher=enricher)
+    pipe.submit_text(123456789, 100, "redis nginx kafka mongo docker в одном сообщении")
+    result = pipe.drive(123456789, 100)
+
+    assert len(result.links) == cfg.max_links_per_note, result.links
+    assert "Выброшенный" not in result.links
+    assert store.concept_names() == []
+
+
+def test_a_successful_enrichment_resets_the_attempt_counter(env: Env) -> None:
+    """Строгое == в пороге уведомления: без обнуления неудачи разных шагов
+    суммируются, и единственное уведомление о застрявшем сообщении не придёт."""
+    cfg, store, index, git = env
+    pipe = Pipeline(cfg, store, index, git, enricher=FakeEnricher())
+    pipe.submit_text(123456789, 100, "цветы лучше лампочек")
+    store.set_state(123456789, 100, State.RECEIVED, attempts=7)
+
+    pipe._enrich(store.get(123456789, 100))  # type: ignore[arg-type]
+
+    stored = store.get(123456789, 100)
+    assert stored is not None
+    assert stored.attempts == 0

@@ -182,9 +182,19 @@ class Store:
         ).fetchone()
         return int(row["mentions"])
 
-    def concept_names(self) -> list[str]:
-        """Имена известных концептов, в стабильном порядке."""
-        rows = self._conn.execute("SELECT name FROM concepts ORDER BY name").fetchall()
+    def concept_names(self, limit: int | None = None) -> list[str]:
+        """Имена известных концептов, самые упоминаемые первыми.
+
+        Порядок по числу упоминаний, а не по алфавиту: список уезжает в промпт, и при
+        срезе туда должны попадать концепты, которые действительно в ходу, а не те,
+        чьё имя начинается с буквы «А».
+        """
+        sql = "SELECT name FROM concepts ORDER BY mentions DESC, name"
+        params: tuple[int, ...] = ()
+        if limit is not None:
+            sql += " LIMIT ?"
+            params = (limit,)
+        rows = self._conn.execute(sql, params).fetchall()
         return [str(row["name"]) for row in rows]
 
     def set_concept_note(self, name: str, note_path: str) -> None:

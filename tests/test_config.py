@@ -154,3 +154,17 @@ def test_non_finite_timeout_is_refused(value: str):
     """float("nan") <= 0 — это False, поэтому без isfinite nan прошёл бы проверку."""
     with pytest.raises(ConfigError, match="LLM_TIMEOUT_S"):
         load_config(BASE | {"LLM_TIMEOUT_S": value})
+
+
+def test_max_links_can_be_overridden():
+    assert load_config(BASE | {"MAX_LINKS_PER_NOTE": "3"}).max_links_per_note == 3
+
+
+def test_negative_max_links_is_refused():
+    with pytest.raises(ConfigError, match="MAX_LINKS_PER_NOTE"):
+        load_config(BASE | {"MAX_LINKS_PER_NOTE": "-1"})
+
+
+def test_non_numeric_max_links_is_refused():
+    with pytest.raises(ConfigError, match="MAX_LINKS_PER_NOTE"):
+        load_config(BASE | {"MAX_LINKS_PER_NOTE": "пять"})

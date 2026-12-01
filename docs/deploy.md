@@ -117,6 +117,35 @@ ssh $PI "sudo cp $APP/deploy/tg-obsidian.service /etc/systemd/system/ && sudo sy
 перестал бы соответствовать тому, когда ты говорил. Проверить, что подставилось:
 `systemctl show tg-obsidian -p Environment`.
 
+### Без root
+
+Если `sudo` недоступен, а для пользователя включён linger
+(`loginctl show-user <имя> -p Linger` отвечает `yes`), сервис ставится в
+пользовательский менеджер и всё равно поднимается при загрузке:
+
+```bash
+ssh $PI "cd $APP && sed -e \"s|__APP_DIR__|\$HOME/tg-obsidian|g\" -e \"s|__TZ__|<твоя зона>|g\" deploy/tg-obsidian.user.service.template > deploy/tg-obsidian.user.service && mkdir -p ~/.config/systemd/user && install -m 644 deploy/tg-obsidian.user.service ~/.config/systemd/user/tg-obsidian.service && systemctl --user daemon-reload && systemctl --user enable --now tg-obsidian && sleep 5 && systemctl --user is-active tg-obsidian"
+```
+
+Логи тогда читаются как `journalctl --user-unit tg-obsidian -f`, а команды
+управления требуют `--user`.
+
+Отличие от системного варианта одно и существенное: `MemoryMax` в
+пользовательском юните не работает без делегирования cgroup, проверяется через
+`systemctl --user show tg-obsidian -p MemoryMax` (`infinity` значит «не
+ограничен»). Риск при этом меньше, чем когда предел проектировался: длинное
+голосовое обрабатывается по одному фрагменту, а промежуточные файлы лежат на
+диске, не в tmpfs. Но предела нет, и это причина однажды перейти на системный юнит.
+
+**Переход с пользовательского на системный.** Два экземпляра одновременно
+запускать нельзя: оба вызывают `getUpdates`, Telegram отдаёт обновления то
+одному, то другому, и половина сообщений уходит не туда. Сначала остановить
+пользовательский, только потом ставить системный:
+
+```bash
+ssh $PI -t 'systemctl --user disable --now tg-obsidian && rm -f ~/.config/systemd/user/tg-obsidian.service && systemctl --user daemon-reload && systemctl --user is-active tg-obsidian'
+```
+
 Три настройки в шаблоне стоят не по умолчанию, и все намеренно:
 
 - `TMPDIR` указывает на диск, а не на `/tmp`. На Debian 13 `/tmp` — это tmpfs,

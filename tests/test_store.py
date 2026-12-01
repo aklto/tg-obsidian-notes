@@ -162,3 +162,9 @@ def test_asr_engine_is_its_own_column(store: Store):
     assert msg.asr_engine == "gpt-transcribe"
     # enrichment остаётся свободным под JSON от LLM в фазе 3.
     assert msg.enrichment is None
+
+
+def test_concept_names_are_sorted(store: Store):
+    store.bump_concept("Яблоко", "Inbox/a.md")
+    store.bump_concept("Авокадо", "Inbox/b.md")
+    assert store.concept_names() == ["Авокадо", "Яблоко"]

@@ -2,7 +2,7 @@ import json
 import logging
 import shutil
 import subprocess
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import replace
 from pathlib import Path
 from urllib.parse import quote
@@ -12,7 +12,7 @@ import pytest
 from tgobsidian.asr import AsrError, Transcript
 from tgobsidian.audio import AudioError
 from tgobsidian.config import Config
-from tgobsidian.enrich import Enrichment
+from tgobsidian.enrich import EnrichError, Enrichment
 from tgobsidian.index import VaultIndex
 from tgobsidian.pipeline import (
     ASR_MAX_ATTEMPTS,
@@ -1452,3 +1452,145 @@ def test_validation_survives_an_unusable_answer(env: Env, answer: str) -> None:
     _cfg, _store, index, _git = env
     index.rebuild()
     assert validate_enrichment(answer, index, budget=5) == Enrichment(None, (), ())
+
+
+class FakeEnricher:
+    """Считает вызовы: обогащение обязано случиться ровно один раз на сообщение."""
+
+    def __init__(
+        self, result: Enrichment | None = None, error: Exception | None = None
+    ) -> None:
+        self._result = result or Enrichment("Заголовок от модели", (), ())
+        self._error = error
+        self.calls = 0
+
+    def enrich(
+        self, transcript: str, candidates: Sequence[str], concepts: Sequence[str]
+    ) -> Enrichment:
+        self.calls += 1
+        if self._error is not None:
+            raise self._error
+        return self._result
+
+
+def test_model_title_goes_to_heading_and_aliases_not_to_filename(env: Env) -> None:
+    """Имя файла детерминированное: иначе повтор после падения дал бы вторую заметку."""
+    cfg, store, index, git = env
+    pipe = Pipeline(cfg, store, index, git, enricher=FakeEnricher())
+    pipe.submit_text(123456789, 100, "цветы лучше лампочек")
+    result = pipe.drive(123456789, 100)
+
+    assert result.note_rel is not None
+    assert "cvety-luchshe-lampochek" in result.note_rel
+    assert "zagolovok" not in result.note_rel
+    text = (cfg.vault_path / result.note_rel).read_text(encoding="utf-8")
+    assert "# Заголовок от модели" in text
+    front = text.split("---")[1]
+    assert "Заголовок от модели" in front
+    assert "цветы лучше лампочек" in front
+
+
+def test_enrichment_is_stored_and_reused_after_a_crash(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Повтор не зовёт модель заново: содержимое заметки одинаково у всех попыток."""
+    cfg, store, index, git = env
+    enricher = FakeEnricher()
+    pipe = Pipeline(cfg, store, index, git, enricher=enricher)
+    pipe.submit_text(123456789, 100, "цветы лучше лампочек")
+
+    real_set_state = store.set_state
+
+    def crash_on_noted(*args: object, **kwargs: object) -> None:
+        if State.NOTED in args:
+            raise RuntimeError("процесс убит после обогащения")
+        real_set_state(*args, **kwargs)  # type: ignore[arg-type]
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "set_state", crash_on_noted)
+        with pytest.raises(RuntimeError, match="процесс убит после обогащения"):
+            pipe.drive(123456789, 100)
+
+    assert enricher.calls == 1
+    stored = store.get(123456789, 100)
+    assert stored is not None and stored.enrichment is not None
+
+    result = pipe.drive(123456789, 100)
+    assert result.state is State.COMMITTED
+    assert enricher.calls == 1, "второй вызов модели недопустим"
+    assert len(_new_notes(cfg)) == 1
+    text = (cfg.vault_path / str(result.note_rel)).read_text(encoding="utf-8")
+    assert "# Заголовок от модели" in text
+
+
+def test_enrichment_failure_still_produces_a_note(
+    env: Env, caplog: pytest.LogCaptureFixture
+) -> None:
+    cfg, store, index, git = env
+    enricher = FakeEnricher(error=EnrichError("таймаут"))
+    pipe = Pipeline(cfg, store, index, git, enricher=enricher)
+    pipe.submit_text(123456789, 100, "цветы лучше лампочек")
+    with caplog.at_level(logging.WARNING, logger="tgobsidian.pipeline"):
+        result = pipe.drive(123456789, 100)
+
+    assert result.state is State.COMMITTED
+    assert result.error is None
+    text = (cfg.vault_path / str(result.note_rel)).read_text(encoding="utf-8")
+    assert "# цветы лучше лампочек" in text
+    record = next(r for r in caplog.records if "обогащение" in r.getMessage())
+    assert record.exc_info is not None, "без трассировки ошибка в нашем коде не видна"
+
+
+def test_enrichment_is_never_retried(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Одна попытка на сообщение: ENRICHED без ответа означает «пробовали», не «удалось».
+
+    Проверка идёт через сбой записи: после успешной записи сообщение уходит в
+    COMMITTED и повторный проход его не трогает, так что без сбоя тест был бы пустым.
+    """
+    cfg, store, index, git = env
+    enricher = FakeEnricher(error=EnrichError("таймаут"))
+    pipe = Pipeline(cfg, store, index, git, enricher=enricher)
+    pipe.submit_text(123456789, 100, "цветы лучше лампочек")
+
+    def disk_error(*args: object, **kwargs: object) -> None:
+        raise OSError("диск отвалился")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("tgobsidian.pipeline.write_note", disk_error)
+        pipe.drive(123456789, 100)
+    stored = store.get(123456789, 100)
+    assert stored is not None and stored.state is State.ENRICHED
+
+    result = pipe.drive(123456789, 100)
+    assert result.state is State.COMMITTED
+    assert enricher.calls == 1
+
+
+def test_empty_transcript_is_not_sent_to_the_model(env: Env) -> None:
+    cfg, store, index, git = env
+    enricher = FakeEnricher()
+    pipe = Pipeline(cfg, store, index, git, enricher=enricher)
+    store.add_message(123456789, 100, transcript="", audio_path="Inbox/audio/a.ogg")
+    result = pipe.drive(123456789, 100)
+    assert result.state is State.COMMITTED
+    assert enricher.calls == 0
+
+
+def test_without_an_enricher_behaviour_is_unchanged(env: Env) -> None:
+    cfg, store, index, git = env
+    pipe = Pipeline(cfg, store, index, git)
+    pipe.submit_text(123456789, 100, "цветы лучше лампочек")
+    result = pipe.drive(123456789, 100)
+    assert result.state is State.COMMITTED
+    text = (cfg.vault_path / str(result.note_rel)).read_text(encoding="utf-8")
+    assert "# цветы лучше лампочек" in text
+
+
+def test_model_links_appear_in_the_note(env: Env) -> None:
+    cfg, store, index, git = env
+    enricher = FakeEnricher(Enrichment("Про докер", ("Docker",), ()))
+    pipe = Pipeline(cfg, store, index, git, enricher=enricher)
+    pipe.submit_text(123456789, 100, "сегодня ничего про контейнеры не упоминал")
+    result = pipe.drive(123456789, 100)
+    text = (cfg.vault_path / str(result.note_rel)).read_text(encoding="utf-8")
+    assert "[[Docker]]" in text

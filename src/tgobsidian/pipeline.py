@@ -13,7 +13,8 @@
 есть заметка с ``asr_failed: true``. Сообщение не теряется ни в одном из вариантов.
 Запись сохраняется в момент приёма, раньше всего остального, в каталог вне vault:
 в репозиторий заметок она не попадает ни при успехе, ни при сбое.
-Обогащение появится позже и встанет в промежуток, не меняя остального.
+Обогащение встаёт между распознаванием и записью: одна попытка на сообщение,
+ответ модели сохраняется в Store и переиспользуется повтором.
 
 Каждый переход записывается в Store до начала следующего шага, поэтому процесс,
 убитый в любой точке, на старте берёт ``Store.pending()`` и продолжает с последнего
@@ -61,7 +62,7 @@ from urllib.parse import quote
 from .asr import Asr, AsrError
 from .audio import AudioError, convert_to_wav16k, probe_duration
 from .config import Config
-from .enrich import Enrichment
+from .enrich import Enricher, EnrichError, Enrichment
 from .index import VaultIndex
 from .notes import (
     NoteContent,
@@ -131,6 +132,10 @@ _OBSIDIAN_COMMENT = "%%"
 _TITLE_MIN = 3
 _TITLE_MAX = 80
 
+# Больше пятидесяти имён в промпте — это уже десятки тысяч токенов на вызов, и
+# модель начинает выбирать хуже, а не лучше.
+_CANDIDATE_LIMIT = 50
+
 
 class _DiskFullError(Exception):
     """Места действительно нет — в отличие от сбоя самой проверки.
@@ -192,12 +197,14 @@ class Pipeline:
         index: VaultIndex,
         git: VaultGit,
         asr: Asr | None = None,
+        enricher: Enricher | None = None,
     ) -> None:
         self._cfg = cfg
         self._store = store
         self._index = index
         self._git = git
         self._asr = asr
+        self._enricher = enricher
         self._halted = False
 
     def submit_text(
@@ -331,6 +338,9 @@ class Pipeline:
             if not msg.transcript and not msg.audio_path:
                 return self._fail(msg, "нет транскрипта")
             try:
+                # Внутри try: сбой чтения vault при сборке кандидатов — это OSError,
+                # и он должен откладывать сообщение, а не ронять проход.
+                msg = self._enrich(msg)
                 msg, links = self._write(msg)
             except _DiskFullError as exc:
                 return self._fail(msg, str(exc), disk_full=True)
@@ -356,6 +366,81 @@ class Pipeline:
             git_failed=git_failed,
             needs_alert=_needs_alert(msg),
         )
+
+    def _enrich_inputs(self, transcript: str) -> tuple[list[str], list[str]]:
+        """Кандидаты для модели и уже известные концепты.
+
+        Настоящего отбора по смыслу здесь нет: сначала дословные совпадения, затем
+        остальные заголовки по алфавиту до лимита. На нынешнем объёме в промпт
+        попадает весь vault, и это точно; после пятидесяти заметок обрезка станет
+        произвольной, и тогда понадобится настоящий retrieval. Не считать это
+        решённым.
+        """
+        self._index.rebuild()
+        exact = self._index.find_mentions(transcript, limit=_CANDIDATE_LIMIT)
+        candidates = list(exact)
+        for entry in sorted(self._index.entries(), key=lambda e: e.title):
+            if len(candidates) >= _CANDIDATE_LIMIT:
+                break
+            if entry.title not in candidates:
+                candidates.append(entry.title)
+        # Без списочного выражения: ruff ловит бесполезную копию правилом C416.
+        return candidates, self._store.concept_names()
+
+    def _enrich(self, msg: Message) -> Message:
+        """Одна попытка. ENRICHED значит «пробовали», а не «удалось».
+
+        Сохранённый JSON переиспользуется, поэтому заголовок и связи у заметки
+        одинаковы у всех попыток: иначе повтор после падения дал бы другое имя файла
+        и вторую заметку вместо подхвата первой.
+        """
+        if self._enricher is None or msg.state is State.ENRICHED:
+            return msg
+        transcript = msg.transcript or ""
+        if not transcript:
+            # Нечего обогащать: пустой транскрипт — это сбой распознавания, и вызов
+            # модели на пустой строке стоил бы денег ради гарантированно пустого ответа.
+            return msg
+        try:
+            candidates, concepts = self._enrich_inputs(transcript)
+            result = self._enricher.enrich(transcript, candidates, concepts)
+        except EnrichError as exc:
+            # exc_info обязателен: любой сбой обогащения приходит одним типом, и без
+            # трассировки ошибка в нашем же коде (TypeError на неверном аргументе,
+            # опечатка в сборке запроса) выглядела бы в журнале точно как
+            # недоступность провайдера и осталась бы незамеченной. Текст ошибки SDK
+            # может содержать фрагмент ключа: из журнала его вырезает
+            # _RedactingFormatter, а в ответ владельцу этот текст идёт только через
+            # _safe_error.
+            log.warning(
+                "обогащение сообщения (%s, %s) не удалось, заметка будет без него: %s",
+                msg.chat_id,
+                msg.message_id,
+                exc,
+                exc_info=True,
+            )
+            self._store.set_state(
+                msg.chat_id,
+                msg.message_id,
+                State.ENRICHED,
+                last_error=f"обогащение не удалось: {exc}",
+            )
+            return self._reload(msg)
+        self._store.set_state(
+            msg.chat_id,
+            msg.message_id,
+            State.ENRICHED,
+            enrichment=json.dumps(
+                {
+                    "title": result.title,
+                    "links": list(result.links),
+                    "new_concepts": list(result.new_concepts),
+                },
+                ensure_ascii=False,
+            ),
+            last_error=None,
+        )
+        return self._reload(msg)
 
     def _transcribe(self, msg: Message) -> Message:
         """Одна попытка распознавания; итог фиксируется в Store до следующего шага.
@@ -531,8 +616,11 @@ class Pipeline:
         # иначе имя файла зависело бы от зоны процесса на момент чтения.
         created = datetime.fromisoformat(msg.received_at)
         asr_failed = _asr_failed(msg)
-        title = title_from_transcript(transcript) if transcript else "Голосовая заметка"
-        filename = note_filename(created, title)
+        plain_title = title_from_transcript(transcript) if transcript else "Голосовая заметка"
+        # Имя файла — только от детерминированного заголовка. Заголовок модели в имени
+        # сделал бы имя зависящим от недетерминированного ответа, и повтор после
+        # падения не нашёл бы свою заметку.
+        filename = note_filename(created, plain_title)
 
         existing = self._find_own_note(filename.removesuffix(".md"), msg)
         if existing is not None:
@@ -546,9 +634,20 @@ class Pipeline:
             # «заметка не создана», который в этом случае был бы ложью.
             self._check_space()
             self._index.rebuild()
+            enriched = validate_enrichment(
+                msg.enrichment, self._index, self._cfg.max_links_per_note
+            )
+            title = enriched.title or plain_title
             mentions = self._index.find_mentions(transcript, limit=self._cfg.max_links_per_note)
-            known, _unknown = self._index.validate_links(mentions)
-            links = tuple(known[: self._cfg.max_links_per_note])
+            deterministic, _unknown = self._index.validate_links(mentions)
+            merged: list[str] = []
+            for name in (*enriched.links, *deterministic, *enriched.new_concepts):
+                if name not in merged:
+                    merged.append(name)
+            links = tuple(merged[: self._cfg.max_links_per_note])
+            # Оба заголовка уходят в aliases: заметка бота должна быть достижимой
+            # целью ссылки и по словам транскрипта, и по названию от модели.
+            aliases = (title,) if title == plain_title else (title, plain_title)
             content = NoteContent(
                 title=title,
                 body=transcript,
@@ -556,11 +655,11 @@ class Pipeline:
                 tg_chat_id=msg.chat_id,
                 tg_message_id=msg.message_id,
                 lang=_NOTE_LANG,
-                # Заголовок уходит в aliases, иначе заметка бота не может быть целью
+                # Заголовки уходят в aliases, иначе заметка бота не может быть целью
                 # ссылки: ключи сопоставления строятся из имени файла, а бот называет
                 # файлы датой и латинским слагом, с которым русская речь не совпадёт
-                # никогда. Без этой строки граф по заметкам бота остаётся пустым.
-                aliases=(title,),
+                # никогда. Без этого граф по заметкам бота остаётся пустым.
+                aliases=aliases,
                 links=links,
                 asr=msg.asr_engine,
                 asr_failed=asr_failed,

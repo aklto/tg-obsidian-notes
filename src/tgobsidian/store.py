@@ -182,6 +182,11 @@ class Store:
         ).fetchone()
         return int(row["mentions"])
 
+    def concept_names(self) -> list[str]:
+        """Имена известных концептов, в стабильном порядке."""
+        rows = self._conn.execute("SELECT name FROM concepts ORDER BY name").fetchall()
+        return [str(row["name"]) for row in rows]
+
     def set_concept_note(self, name: str, note_path: str) -> None:
         self._conn.execute("UPDATE concepts SET note_path=? WHERE name=?", (note_path, name))
 

@@ -1206,6 +1206,11 @@ def test_validation_refuses_concept_names_that_would_break_a_link(env: Env) -> N
         "две\nстроки",
         "..",
         ".скрытый",
+        "Тема|Алиас",
+        "Тема#Раздел",
+        "Блок^ссылка",
+        "Проект:итоги",
+        "Скрытое%%внутри",
     ]
     raw = json.dumps({"title": "т", "links": [], "new_concepts": bad}, ensure_ascii=False)
     assert validate_enrichment(raw, index, budget=5).new_concepts == ()

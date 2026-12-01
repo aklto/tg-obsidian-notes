@@ -14,6 +14,7 @@ from collections.abc import Iterable
 from .asr import Asr, OpenAiAsr
 from .bot import run
 from .config import load_config
+from .enrich import Enricher, OpenAiEnricher
 from .index import VaultIndex
 from .pipeline import Pipeline
 from .store import Store
@@ -65,7 +66,14 @@ def main() -> None:
         asr = OpenAiAsr(cfg.openai_api_key, model=cfg.asr_model)
     else:
         log.warning("OPENAI_API_KEY не задан: голосовые будут сохраняться без расшифровки")
-    pipeline = Pipeline(cfg, store, index, git, asr=asr)
+    enricher: Enricher | None = None
+    if cfg.openai_api_key:
+        enricher = OpenAiEnricher(
+            cfg.openai_api_key, model=cfg.llm_model, timeout_s=cfg.llm_timeout_s
+        )
+    else:
+        log.warning("OPENAI_API_KEY не задан: заметки будут без заголовков и связей от модели")
+    pipeline = Pipeline(cfg, store, index, git, asr=asr, enricher=enricher)
 
     try:
         asyncio.run(run(cfg, pipeline))

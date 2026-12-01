@@ -62,7 +62,7 @@ from urllib.parse import quote
 from .asr import Asr, AsrError
 from .audio import AudioError, convert_to_wav16k, probe_duration
 from .config import Config
-from .enrich import Enricher, Enrichment
+from .enrich import Enricher, EnrichError, Enrichment
 from .index import VaultIndex
 from .notes import (
     NoteContent,
@@ -423,6 +423,11 @@ class Pipeline:
         Сохранённый JSON переиспользуется, поэтому заголовок и связи у заметки
         одинаковы у всех попыток: иначе повтор после падения дал бы другое имя файла
         и вторую заметку вместо подхвата первой.
+
+        Остаточный риск, который здесь не закрыт: если упадут обе записи состояния —
+        например база заблокирована или диск полон, — исключение выйдет наружу и
+        модель будет вызвана ещё раз на следующем проходе. Закрывать это здесь
+        нечем: при сбое самой базы встанет весь конвейер, а не одно сообщение.
         """
         if self._enricher is None or msg.state is State.ENRICHED:
             return msg
@@ -442,8 +447,22 @@ class Pipeline:
                 },
                 ensure_ascii=False,
             )
+        except OSError:
+            # Пробрасывается нарочно: сбой чтения vault при сборке кандидатов —
+            # поправимое внешнее условие, и drive обязан отложить сообщение, а не
+            # потерять обогащение навсегда. Перехват здесь лишил бы сообщение
+            # обогащения после мигнувшего диска, и это был бы регресс решения,
+            # принятого в прошлом раунде.
+            raise
         except Exception as exc:
-            log.warning(
+            # Уровень зависит от того, чей это сбой. EnrichError — отказ провайдера,
+            # дело житейское. Всё остальное пришло из нашего кода: подготовки входа
+            # или сериализации, — и будет повторяться на каждом сообщении, а в
+            # Result не попадёт, потому что _write обнулит last_error. Для такого
+            # WARNING мало: ERROR виден в `journalctl -p err` и в grep по журналу.
+            level = logging.WARNING if isinstance(exc, EnrichError) else logging.ERROR
+            log.log(
+                level,
                 "обогащение сообщения (%s, %s) не удалось, заметка будет без него: %s",
                 msg.chat_id,
                 msg.message_id,

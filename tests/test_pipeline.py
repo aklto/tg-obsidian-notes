@@ -1773,25 +1773,35 @@ def test_a_new_concept_reaches_the_note_as_a_link(env: Env) -> None:
     assert "[[Совсем новое]]" in text
 
 
-def test_a_non_enrich_error_does_not_cost_a_second_model_call(env: Env) -> None:
+def test_a_non_enrich_error_does_not_cost_a_second_model_call(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Главная находка ревью: узкий except давал бесконечный платный цикл.
 
-    Исключение не типа EnrichError выходило из drive, сообщение оставалось без
-    заметки, attempts не рос, уведомление не срабатывало, а resume_all гасил ошибку
-    и звал модель заново каждую минуту.
+    Проверка идёт через сбой записи. Без него сообщение в том же проходе уходит в
+    COMMITTED, повторный проход его не трогает, и `calls == 1` было бы истинно даже
+    с выключенной пометкой ENRICHED — то есть тест проходил бы со сломанным кодом.
     """
     cfg, store, index, git = env
     enricher = FakeEnricher(error=ValueError("чужая реализация сломалась"))
     pipe = Pipeline(cfg, store, index, git, enricher=enricher)
     pipe.submit_text(123456789, 100, "цветы лучше лампочек")
 
-    first = pipe.drive(123456789, 100)
-    assert first.state is State.COMMITTED
-    pipe.resume_all()
-    pipe.drive(123456789, 100)
+    def disk_error(*args: object, **kwargs: object) -> None:
+        raise OSError("диск отвалился")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("tgobsidian.pipeline.write_note", disk_error)
+        pipe.drive(123456789, 100)
+
+    stored = store.get(123456789, 100)
+    assert stored is not None
+    assert stored.state is State.ENRICHED, "сбой обогащения обязан означать «пробовали»"
     assert enricher.calls == 1
-    text = (cfg.vault_path / str(first.note_rel)).read_text(encoding="utf-8")
-    assert "# цветы лучше лампочек" in text
+
+    result = pipe.drive(123456789, 100)
+    assert result.state is State.COMMITTED
+    assert enricher.calls == 1, "второй платный вызов недопустим"
 
 
 def test_an_unstorable_answer_does_not_cost_a_second_model_call(env: Env) -> None:
@@ -1838,3 +1848,132 @@ def test_a_blank_transcript_does_not_reach_the_model(env: Env, transcript: str) 
     pipe.submit_text(123456789, 100, transcript)
     pipe.drive(123456789, 100)
     assert enricher.calls == 0
+
+
+@pytest.mark.parametrize("failure", [EnrichError("провайдер молчит"), ValueError("наш баг")])
+def test_error_text_never_reaches_last_error(env: Env, failure: Exception) -> None:
+    """В базе редактирования нет, а текст ошибки SDK может содержать фрагмент ключа.
+
+    Значение читается из самой записи перехода: позже _retry_later или _write
+    перезапишут last_error, и итоговое состояние сообщения для этого не годится.
+    """
+    cfg, store, index, git = env
+    enricher = FakeEnricher(error=failure)
+    pipe = Pipeline(cfg, store, index, git, enricher=enricher)
+    pipe.submit_text(123456789, 100, "текст")
+
+    real = store.set_state
+    written: list[object] = []
+
+    def spy(*args: object, **kwargs: object) -> None:
+        if State.ENRICHED in args:
+            written.append(kwargs.get("last_error"))
+        real(*args, **kwargs)  # type: ignore[arg-type]
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(store, "set_state", spy)
+        pipe.drive(123456789, 100)
+
+    assert len(written) == 1 and isinstance(written[0], str)
+    assert type(failure).__name__ in written[0]
+    assert str(failure) not in written[0]
+
+
+def test_our_own_bug_in_enrichment_is_logged_at_error_level(
+    env: Env, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Отказ провайдера и наш баг обязаны различаться в журнале.
+
+    Наш баг повторится на каждом сообщении, а в Result не попадёт: _write обнулит
+    last_error. Один WARNING на сообщение для этого мало.
+    """
+    cfg, store, index, git = env
+    pipe = Pipeline(cfg, store, index, git, enricher=FakeEnricher(error=ValueError("наш баг")))
+    pipe.submit_text(123456789, 100, "текст")
+    with caplog.at_level(logging.WARNING, logger="tgobsidian.pipeline"):
+        pipe.drive(123456789, 100)
+    ours = next(r for r in caplog.records if "обогащение" in r.getMessage())
+    assert ours.levelno == logging.ERROR, "ошибка нашего кода обязана быть ERROR"
+
+    caplog.clear()
+    pipe2 = Pipeline(cfg, store, index, git, enricher=FakeEnricher(error=EnrichError("молчит")))
+    pipe2.submit_text(123456789, 101, "текст")
+    with caplog.at_level(logging.WARNING, logger="tgobsidian.pipeline"):
+        pipe2.drive(123456789, 101)
+    theirs = next(r for r in caplog.records if "обогащение" in r.getMessage())
+    assert theirs.levelno == logging.WARNING, "отказ провайдера — дело житейское"
+
+
+def test_a_vault_read_failure_defers_instead_of_losing_enrichment(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """OSError при сборке кандидатов обязан откладывать сообщение, а не терять его.
+
+    Перехват OSError в _enrich был бы регрессом: после мигнувшего диска сообщение
+    осталось бы без обогащения навсегда.
+    """
+    cfg, store, index, git = env
+    enricher = FakeEnricher()
+    pipe = Pipeline(cfg, store, index, git, enricher=enricher)
+    pipe.submit_text(123456789, 100, "текст про докер")
+
+    def vault_gone(_self: object) -> None:
+        raise OSError("vault недоступен")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("tgobsidian.index.VaultIndex.rebuild", vault_gone)
+        first = pipe.drive(123456789, 100)
+
+    assert first.state is not State.ENRICHED, "обогащение не должно считаться испробованным"
+    assert enricher.calls == 0
+    assert [(m.chat_id, m.message_id) for m in store.pending()] == [(123456789, 100)]
+
+    second = pipe.drive(123456789, 100)
+    assert second.state is State.COMMITTED
+    assert enricher.calls == 1, "после восстановления vault обогащение обязано состояться"
+
+
+def test_candidates_have_no_duplicates(env: Env) -> None:
+    """Дубль в промпте — потраченные токены и худший выбор модели."""
+    cfg, store, index, git = env
+    enricher = FakeEnricher()
+    pipe = Pipeline(cfg, store, index, git, enricher=enricher)
+    pipe.submit_text(123456789, 100, "докер и ещё раз докер и докер")
+    pipe.drive(123456789, 100)
+    assert len(set(enricher.candidates)) == len(enricher.candidates)
+
+
+def test_candidates_beyond_exact_matches_are_alphabetical(env: Env) -> None:
+    """Порядок обязан быть определённым: иначе состав промпта зависит от обхода ФС.
+
+    Индекс отдаёт записи по пути, а не по заголовку; каталог Archive нарочно ставит
+    путь и заголовок в разный порядок, иначе мутация сортировки осталась бы незаметной.
+    """
+    cfg, store, index, git = env
+    (cfg.vault_path / "Archive").mkdir()
+    (cfg.vault_path / "Archive" / "Zulu.md").write_text("# Zulu\n", encoding="utf-8")
+    (cfg.vault_path / "Inbox" / "Alpha.md").write_text("# Alpha\n", encoding="utf-8")
+    enricher = FakeEnricher()
+    pipe = Pipeline(cfg, store, index, git, enricher=enricher)
+    pipe.submit_text(123456789, 100, "текст без совпадений")
+    pipe.drive(123456789, 100)
+
+    assert enricher.candidates == ["Alpha", "Docker", "Zulu"]
+
+
+def test_exact_match_limit_is_passed_through(env: Env) -> None:
+    """Лимит дословных совпадений не проверялся: find_mentions(limit=1) проходил.
+
+    Aaa и Bbb стоят раньше по алфавиту: с урезанным лимитом они вытеснили бы
+    совпадения из головы списка.
+    """
+    cfg, store, index, git = env
+    for name in ("Aaa", "Bbb", "Redis", "Nginx"):
+        (cfg.vault_path / "Inbox" / f"{name}.md").write_text(f"# {name}\n", encoding="utf-8")
+    index.rebuild()
+    enricher = FakeEnricher()
+    pipe = Pipeline(cfg, store, index, git, enricher=enricher)
+    pipe.submit_text(123456789, 100, "redis nginx docker в одном сообщении")
+    pipe.drive(123456789, 100)
+
+    assert set(enricher.candidates[:3]) == {"Docker", "Redis", "Nginx"}, enricher.candidates

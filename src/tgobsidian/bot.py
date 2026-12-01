@@ -106,6 +106,12 @@ def _compose(result: Result, uri: str | None, secrets: Iterable[str]) -> str:
             "развожу. Заметка не потеряна и уедет сразу после того, как ты "
             f"разберёшься с расхождением. Подробности: {_safe_error(result.error, secrets)}"
         )
+    if result.asr_deferred:
+        return (
+            "Аудио сохранено, расшифровка отложена: повторю сам. "
+            f"Причина: {_safe_error(result.error, secrets)}\n"
+            "Не отправляй повторно: получится вторая заметка."
+        )
     if result.state is State.COMMITTED:
         lines = [f"Заметка сохранена: {result.note_rel}"]
         if result.asr_failed:

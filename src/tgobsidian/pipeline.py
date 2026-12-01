@@ -6,10 +6,12 @@
                                               \\-> FAILED
 
 Текстовое сообщение из RECEIVED сразу переходит в NOTED. Голосовое сначала
-распознаётся: результат (или пустая строка при сбое) фиксируется в TRANSCRIBED до
-записи файла, поэтому повторный ``drive`` не платит за распознавание второй раз.
-Сбой распознавания не теряет сообщение: заметка создаётся с ``asr_failed: true`` и
-встроенным аудио. Аудио копируется в vault в момент приёма, раньше всего остального.
+распознаётся: удачный результат фиксируется в TRANSCRIBED до записи файла, поэтому
+повторный ``drive`` не платит за распознавание второй раз. Сбой провайдера оставляет
+сообщение в RECEIVED с пустым ``transcript``, и проход восстановления повторяет
+попытку; после ``ASR_MAX_ATTEMPTS`` неудач в TRANSCRIBED пишется пустая строка, то
+есть заметка с ``asr_failed: true``. Сообщение не теряется ни в одном из вариантов.
+Аудио сохраняется в момент приёма, раньше всего остального.
 Обогащение появится позже и встанет в промежуток, не меняя остального.
 
 Каждый переход записывается в Store до начала следующего шага, поэтому процесс,
@@ -107,6 +109,9 @@ class Result:
     error: str | None = None
     halted: bool = False
     asr_failed: bool = False
+    # Распознавание не удалось, но попытки не исчерпаны: заметки ещё нет и ответ
+    # обязан говорить «отложена», а не «не удалась».
+    asr_deferred: bool = False
     chat_id: int = 0
     message_id: int = 0
     attempts: int = 0
@@ -252,6 +257,19 @@ class Pipeline:
 
         if msg.state is State.RECEIVED and msg.audio_path and msg.transcript is None:
             msg = self._transcribe(msg)
+            if msg.transcript is None:
+                # Распознавание отложено: заметка пишется только когда итог известен,
+                # иначе она уехала бы в репозиторий без расшифровки и уже не ожила бы.
+                return Result(
+                    note_rel=None,
+                    state=msg.state,
+                    error=msg.last_error,
+                    asr_deferred=True,
+                    chat_id=msg.chat_id,
+                    message_id=msg.message_id,
+                    attempts=msg.attempts,
+                    needs_alert=_needs_alert(msg),
+                )
 
         links: tuple[str, ...] = ()
         if msg.state in (State.RECEIVED, State.TRANSCRIBED, State.ENRICHED):
@@ -283,7 +301,14 @@ class Pipeline:
         )
 
     def _transcribe(self, msg: Message) -> Message:
-        """Распознаёт один раз: итог (текст или пустая строка) фиксируется в Store.
+        """Одна попытка распознавания; итог фиксируется в Store до следующего шага.
+
+        Сбой провайдера не хоронит расшифровку: состояние остаётся RECEIVED,
+        ``transcript`` — NULL, и проход восстановления вернётся через минуту.
+        Только после ``ASR_MAX_ATTEMPTS`` неудач пишется пустой транскрипт, то есть
+        заметка с ``asr_failed: true``. Два отказа повторять бессмысленно и они
+        терминальны сразу: ненастроенный движок не починится до перезапуска, а
+        нечитаемая запись на следующей попытке даст те же байты и тот же AudioError.
 
         Ловятся только AsrError и AudioError. Остальное — ошибка в коде, и скрывать её
         значило бы выдать баг за «сбой распознавания».
@@ -291,32 +316,65 @@ class Pipeline:
         rel = msg.audio_path
         if rel is None:
             raise ValueError("у сообщения нет аудио")
+        if self._asr is None:
+            return self._asr_gave_up(msg, "движок распознавания не настроен")
         try:
-            if self._asr is None:
-                raise AsrError("движок распознавания не настроен")
             with tempfile.TemporaryDirectory() as tmp:
                 wav = Path(tmp) / "audio.wav"
                 convert_to_wav16k(self._cfg.vault_path / rel, wav)
                 transcript = self._asr.transcribe(wav, lang_hint=_NOTE_LANG)
-        except (AsrError, AudioError) as exc:
-            log.warning("не удалось распознать (%s, %s): %s", msg.chat_id, msg.message_id, exc)
+        except AudioError as exc:
+            return self._asr_gave_up(msg, f"запись не читается: {exc}")
+        except AsrError as exc:
+            attempts = msg.attempts + 1
+            if attempts >= ASR_MAX_ATTEMPTS:
+                return self._asr_gave_up(msg, str(exc), attempts=attempts)
+            log.warning(
+                "распознавание (%s, %s) отложено, попытка %d из %d: %s",
+                msg.chat_id,
+                msg.message_id,
+                attempts,
+                ASR_MAX_ATTEMPTS,
+                exc,
+            )
             self._store.set_state(
                 msg.chat_id,
                 msg.message_id,
-                State.TRANSCRIBED,
-                transcript="",
+                State.RECEIVED,
                 last_error=str(exc),
-                attempts=msg.attempts + 1,
+                attempts=attempts,
             )
-        else:
-            self._store.set_state(
-                msg.chat_id,
-                msg.message_id,
-                State.TRANSCRIBED,
-                transcript=transcript.text,
-                enrichment=transcript.engine,
-                last_error=None,
-            )
+            return self._reload(msg)
+        self._store.set_state(
+            msg.chat_id,
+            msg.message_id,
+            State.TRANSCRIBED,
+            transcript=transcript.text,
+            enrichment=transcript.engine,
+            last_error=None,
+            attempts=0,
+        )
+        return self._reload(msg)
+
+    def _asr_gave_up(
+        self, msg: Message, reason: str, *, attempts: int | None = None
+    ) -> Message:
+        """Пустой транскрипт — решение, а не отсутствие результата: заметка пойдёт
+        с ``asr_failed: true``, и повторять распознавание больше не нужно."""
+        log.warning(
+            "распознавание (%s, %s) окончательно не удалось: %s",
+            msg.chat_id,
+            msg.message_id,
+            reason,
+        )
+        self._store.set_state(
+            msg.chat_id,
+            msg.message_id,
+            State.TRANSCRIBED,
+            transcript="",
+            last_error=reason,
+            attempts=msg.attempts + 1 if attempts is None else attempts,
+        )
         return self._reload(msg)
 
     def _fail(self, msg: Message, reason: str) -> Result:

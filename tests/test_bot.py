@@ -604,6 +604,25 @@ def test_reply_on_asr_failure_says_audio_saved_and_transcription_deferred() -> N
     assert "расшифров" in text.lower()
 
 
+def test_reply_on_deferred_transcription_says_saved_and_deferred_not_failed() -> None:
+    text = reply_text(
+        Result(note_rel=None, state=State.RECEIVED, error="429", asr_deferred=True), None
+    )
+    lowered = text.lower()
+    assert "аудио сохранено" in lowered
+    assert "отложен" in lowered
+    assert "не удалась" not in lowered
+    assert "втор" in lowered
+
+
+def test_reply_on_exhausted_transcription_says_it_failed() -> None:
+    text = reply_text(
+        Result(note_rel="Inbox/v.md", state=State.COMMITTED, asr_failed=True), None
+    )
+    assert "не удалась" in text.lower()
+    assert "отложен" not in text.lower()
+
+
 def test_reply_without_asr_failure_does_not_mention_transcription() -> None:
     text = reply_text(Result(note_rel="Inbox/v.md", state=State.COMMITTED), None)
     assert "расшифров" not in text.lower()

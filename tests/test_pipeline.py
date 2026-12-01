@@ -9,7 +9,7 @@ from tgobsidian.asr import AsrError, Transcript
 from tgobsidian.audio import AudioError
 from tgobsidian.config import Config
 from tgobsidian.index import VaultIndex
-from tgobsidian.pipeline import FAILURE_ALERT_AFTER, Pipeline, Result
+from tgobsidian.pipeline import ASR_MAX_ATTEMPTS, FAILURE_ALERT_AFTER, Pipeline, Result
 from tgobsidian.store import State, Store
 from tgobsidian.vaultgit import GitError, InvariantViolation, PushFailed, VaultGit
 
@@ -588,6 +588,21 @@ class StubAsr:
         return self.outcome
 
 
+class SeqAsr:
+    """Движок с заданной последовательностью исходов: последний повторяется."""
+
+    def __init__(self, outcomes: list[Transcript | Exception]) -> None:
+        self.outcomes = outcomes
+        self.calls = 0
+
+    def transcribe(self, wav_path: Path, *, lang_hint: str | None = None) -> Transcript:
+        self.calls += 1
+        outcome = self.outcomes[min(self.calls - 1, len(self.outcomes) - 1)]
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+
 def _tone(path: Path, seconds: float = 2.0, codec: str | None = None) -> Path:
     cmd = ["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-f", "lavfi"]
     cmd += ["-i", f"sine=frequency=440:duration={seconds}", "-ac", "1", "-ar", "48000"]
@@ -669,7 +684,8 @@ def test_asr_failure_still_creates_note_with_audio(env: Env, tmp_path: Path) -> 
     cfg, store, index, git = env
     pipe = Pipeline(cfg, store, index, git, asr=StubAsr(AsrError("429 rate limit")))
     pipe.submit_voice(1, 200, _tone(tmp_path / "voice.ogg"))
-    result = pipe.drive(1, 200)
+    for _ in range(ASR_MAX_ATTEMPTS):
+        result = pipe.drive(1, 200)
 
     assert result.state is State.COMMITTED
     assert result.asr_failed is True
@@ -681,14 +697,74 @@ def test_asr_failure_still_creates_note_with_audio(env: Env, tmp_path: Path) -> 
     assert list((cfg.vault_path / "assets").glob("*.ogg"))
 
 
-def test_asr_failure_is_not_retried_by_later_drive(env: Env, tmp_path: Path) -> None:
+def test_asr_failure_leaves_the_message_received_and_is_retried(
+    env: Env, tmp_path: Path
+) -> None:
     cfg, store, index, git = env
     asr = StubAsr(AsrError("boom"))
     pipe = Pipeline(cfg, store, index, git, asr=asr)
     pipe.submit_voice(1, 200, _tone(tmp_path / "voice.ogg"))
-    pipe.drive(1, 200)
-    pipe.drive(1, 200)
-    assert asr.calls == 1
+    first = pipe.drive(1, 200)
+    assert first.state is State.RECEIVED
+    assert first.asr_deferred is True
+    assert first.note_rel is None
+    assert _new_notes(cfg) == []
+    assert pipe.drive(1, 200).asr_deferred is True
+    assert asr.calls == 2
+    # Сообщение остаётся в очереди, значит проход восстановления вернётся к нему.
+    assert [m.state for m in store.pending()] == [State.RECEIVED]
+
+
+def test_asr_gives_up_only_after_n_attempts(env: Env, tmp_path: Path) -> None:
+    cfg, store, index, git = env
+    asr = StubAsr(AsrError("503 service unavailable"))
+    pipe = Pipeline(cfg, store, index, git, asr=asr)
+    pipe.submit_voice(1, 200, _tone(tmp_path / "voice.ogg"))
+    states = [pipe.drive(1, 200).state for _ in range(ASR_MAX_ATTEMPTS)]
+    assert states[:-1] == [State.RECEIVED] * (ASR_MAX_ATTEMPTS - 1)
+    assert states[-1] is State.COMMITTED
+    assert asr.calls == ASR_MAX_ATTEMPTS
+    assert len(_new_notes(cfg)) == 1
+
+
+def test_transcription_that_succeeds_on_a_later_attempt_lands_in_the_note(
+    env: Env, tmp_path: Path
+) -> None:
+    cfg, store, index, git = env
+    asr = SeqAsr(
+        [
+            AsrError("429 rate limit"),
+            AsrError("429 rate limit"),
+            Transcript(text="Поднять докер на сервере.", lang="ru", engine="gpt-transcribe"),
+        ]
+    )
+    pipe = Pipeline(cfg, store, index, git, asr=asr)
+    pipe.submit_voice(1, 200, _tone(tmp_path / "voice.ogg"))
+    assert pipe.drive(1, 200).asr_deferred is True
+    assert pipe.drive(1, 200).asr_deferred is True
+    final = pipe.drive(1, 200)
+    assert final.state is State.COMMITTED
+    assert final.asr_failed is False
+    assert final.note_rel is not None
+    text = (cfg.vault_path / final.note_rel).read_text(encoding="utf-8")
+    assert "Поднять докер на сервере." in text
+    assert "asr_failed" not in text
+    assert len(_new_notes(cfg)) == 1
+
+
+def test_resume_pass_retries_a_deferred_transcription(env: Env, tmp_path: Path) -> None:
+    cfg, store, index, git = env
+    asr = SeqAsr(
+        [
+            AsrError("timeout"),
+            Transcript(text="текст из второй попытки", lang="ru", engine="gpt-transcribe"),
+        ]
+    )
+    pipe = Pipeline(cfg, store, index, git, asr=asr)
+    pipe.submit_voice(1, 200, _tone(tmp_path / "voice.ogg"))
+    assert pipe.drive(1, 200).asr_deferred is True
+    assert [r.state for r in pipe.resume_all()] == [State.COMMITTED]
+    assert len(_new_notes(cfg)) == 1
 
 
 def test_audio_error_during_conversion_also_yields_note_with_audio(
@@ -720,7 +796,8 @@ def test_asr_failure_commits_both_note_and_audio(env: Env, tmp_path: Path) -> No
     cfg, store, index, git = env
     pipe = Pipeline(cfg, store, index, git, asr=StubAsr(AsrError("boom")))
     pipe.submit_voice(1, 200, _tone(tmp_path / "voice.ogg"))
-    pipe.drive(1, 200)
+    for _ in range(ASR_MAX_ATTEMPTS):
+        pipe.drive(1, 200)
     changed = subprocess.run(
         ["git", "-c", "core.quotepath=off", "show", "--name-only", "--format=", "HEAD"],
         cwd=cfg.vault_path,

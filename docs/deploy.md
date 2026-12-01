@@ -33,7 +33,7 @@
 
 ```bash
 ssh $PI 'test -d ~/vault || git clone <vault-repo-url> ~/vault'
-ssh $PI 'cd ~/vault && git rev-parse --abbrev-ref HEAD && git status --short && git check-ignore -v Inbox || echo "Inbox не игнорируется"'
+ssh $PI 'cd ~/vault && git rev-parse --abbrev-ref HEAD && git status --short && for d in Inbox Concepts; do git check-ignore -v "$d" || echo "$d не игнорируется"; done'
 ```
 
 Доступ к GitHub на Pi уже настроен отдельным ключом в `~/.ssh/config`
@@ -47,6 +47,12 @@ ssh $PI 'cd ~/vault && git rev-parse --abbrev-ref HEAD && git status --short && 
 не должен попадать ни под один `.gitignore` или `core.excludesFile`: игнорируемый
 путь ломает `git add` на каждом проходе, а очередь при сбое git останавливается на
 самом старом сообщении, так что встанет вся.
+
+То же относится к `Concepts` — каталогу заметок-концептов, появившемуся в фазе 3.
+Заметка и созданный для неё концепт уезжают одним `git add`, поэтому игнорируемый
+`Concepts` останавливает синхронизацию **всех** заметок, а не только концептов:
+ответы станут «сохранено локально, синк отложен», и отдельное уведомление придёт
+только минут через десять. Ничего не теряется, но выглядит как полная поломка.
 
 ## 2. Код и зависимости
 

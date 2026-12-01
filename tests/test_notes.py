@@ -265,7 +265,9 @@ def test_render_note_alias_with_comma_stays_one_element():
 
 
 def test_render_note_keeps_ordinary_values_unquoted():
-    head = _note(asr="gpt-transcribe", aliases=("Иван", "деплой на сервере")).split("\n---\n")[0]
+    head = _note(asr="gpt-transcribe", aliases=("Иван", "деплой на сервере")).split("\n---\n")[
+        0
+    ]
     assert "asr: gpt-transcribe" in head
     assert "aliases: [Иван, деплой на сервере]" in head
 

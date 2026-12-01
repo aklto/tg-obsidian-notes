@@ -205,10 +205,25 @@ def _shaped(data: dict[str, object]) -> Enrichment:
     if not isinstance(title, str):
         raise EnrichError(f"title не строка, а {type(title).__name__}")
     return Enrichment(
-        title=title,
+        title=_encodable(title, "title"),
         links=_string_list(data["links"], "links"),
         new_concepts=_string_list(data["new_concepts"], "new_concepts"),
     )
+
+
+def _encodable(value: str, field: str) -> str:
+    """Строка, непригодная для UTF-8, непригодна и как ответ модели.
+
+    json.loads принимает одиночные суррогаты, а sqlite и write_text падают на них
+    UnicodeEncodeError — это ValueError, не OSError, и в конвейере его не ловит
+    никто. Проверка здесь, потому что модуль отвечает за то, что отдаёт пригодные
+    строки, а не за то, что с ними потом делают.
+    """
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise EnrichError(f"{field} не кодируется в UTF-8: {exc}") from exc
+    return value
 
 
 def _string_list(value: object, field: str) -> tuple[str, ...]:
@@ -217,4 +232,4 @@ def _string_list(value: object, field: str) -> tuple[str, ...]:
     for item in value:
         if not isinstance(item, str):
             raise EnrichError(f"{field} содержит не строку, а {type(item).__name__}")
-    return tuple(cast("list[str]", value))
+    return tuple(_encodable(item, field) for item in cast("list[str]", value))

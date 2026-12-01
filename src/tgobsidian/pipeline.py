@@ -62,7 +62,7 @@ from urllib.parse import quote
 from .asr import Asr, AsrError
 from .audio import AudioError, convert_to_wav16k, probe_duration
 from .config import Config
-from .enrich import Enricher, EnrichError, Enrichment
+from .enrich import Enricher, Enrichment
 from .index import VaultIndex
 from .notes import (
     NoteContent,
@@ -413,56 +413,82 @@ class Pipeline:
     def _enrich(self, msg: Message) -> Message:
         """Одна попытка. ENRICHED значит «пробовали», а не «удалось».
 
+        Ловится Exception, а не только EnrichError, и это не лень. Любое исключение,
+        вышедшее отсюда, покидает drive: сообщение остаётся без заметки, attempts не
+        растёт, порог уведомления не срабатывает, а resume_all гасит исключение и
+        зовёт платную модель заново каждую минуту. То есть узкий except превращал
+        сбой в бесконечный платный цикл. Цена широкого: ошибка в нашем коде выглядит
+        как отказ провайдера, поэтому пишется exc_info.
+
         Сохранённый JSON переиспользуется, поэтому заголовок и связи у заметки
         одинаковы у всех попыток: иначе повтор после падения дал бы другое имя файла
         и вторую заметку вместо подхвата первой.
         """
         if self._enricher is None or msg.state is State.ENRICHED:
             return msg
-        transcript = msg.transcript or ""
+        transcript = (msg.transcript or "").strip()
         if not transcript:
-            # Нечего обогащать: пустой транскрипт — это сбой распознавания, и вызов
-            # модели на пустой строке стоил бы денег ради гарантированно пустого ответа.
+            # Нечего обогащать: пустой или пробельный транскрипт — это сбой
+            # распознавания, и вызов модели стоил бы денег ради пустого ответа.
             return msg
         try:
             candidates, concepts = self._enrich_inputs(transcript)
             result = self._enricher.enrich(transcript, candidates, concepts)
-        except EnrichError as exc:
-            # exc_info обязателен: любой сбой обогащения приходит одним типом, и без
-            # трассировки ошибка в нашем же коде (TypeError на неверном аргументе,
-            # опечатка в сборке запроса) выглядела бы в журнале точно как
-            # недоступность провайдера и осталась бы незамеченной. Текст ошибки SDK
-            # может содержать фрагмент ключа: из журнала его вырезает
-            # _RedactingFormatter, а в ответ владельцу этот текст идёт только через
-            # _safe_error.
-            log.warning(
-                "обогащение сообщения (%s, %s) не удалось, заметка будет без него: %s",
-                msg.chat_id,
-                msg.message_id,
-                exc,
-                exc_info=True,
-            )
-            self._store.set_state(
-                msg.chat_id,
-                msg.message_id,
-                State.ENRICHED,
-                last_error=f"обогащение не удалось: {exc}",
-            )
-            return self._reload(msg)
-        self._store.set_state(
-            msg.chat_id,
-            msg.message_id,
-            State.ENRICHED,
-            enrichment=json.dumps(
+            payload = json.dumps(
                 {
                     "title": result.title,
                     "links": list(result.links),
                     "new_concepts": list(result.new_concepts),
                 },
                 ensure_ascii=False,
-            ),
-            last_error=None,
-        )
+            )
+        except Exception as exc:
+            log.warning(
+                "обогащение сообщения (%s, %s) не удалось, заметка будет без него: %s",
+                msg.chat_id,
+                msg.message_id,
+                type(exc).__name__,
+                exc_info=True,
+            )
+            # В last_error только тип: текст ошибки SDK может содержать фрагмент
+            # ключа, а в базе редактирования нет — в журнале его вырезает
+            # _RedactingFormatter, здесь такой защиты не будет.
+            self._store.set_state(
+                msg.chat_id,
+                msg.message_id,
+                State.ENRICHED,
+                last_error=f"обогащение не удалось: {type(exc).__name__}",
+            )
+            return self._reload(msg)
+        try:
+            self._store.set_state(
+                msg.chat_id,
+                msg.message_id,
+                State.ENRICHED,
+                enrichment=payload,
+                last_error=None,
+                # attempts обнуляется на удачном шаге, как и на остальных: иначе
+                # неудачи подготовки входа суммировались бы с неудачами записи и
+                # порог уведомления срабатывал бы раньше времени.
+                attempts=0,
+            )
+        except Exception as exc:
+            # Пометить «пробовали» обязательно даже так, иначе модель будет
+            # вызываться заново каждую минуту. Без payload эта запись не может
+            # упасть по той же причине.
+            log.warning(
+                "ответ модели для сообщения (%s, %s) не сохранён: %s",
+                msg.chat_id,
+                msg.message_id,
+                type(exc).__name__,
+                exc_info=True,
+            )
+            self._store.set_state(
+                msg.chat_id,
+                msg.message_id,
+                State.ENRICHED,
+                last_error=f"ответ модели не сохранён: {type(exc).__name__}",
+            )
         return self._reload(msg)
 
     def _transcribe(self, msg: Message) -> Message:

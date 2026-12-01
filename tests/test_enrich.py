@@ -239,3 +239,23 @@ def test_model_name_is_passed_through() -> None:
     client = FakeClient('{"title": "t", "links": [], "new_concepts": []}')
     OpenAiEnricher("k", model="другая-модель", client=client).enrich("т", [], [])
     assert client.chat.completions.calls[0]["model"] == "другая-модель"
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        '{"title": "Заголовок \\ud800", "links": [], "new_concepts": []}',
+        '{"title": "т", "links": ["Док\\ud800ер"], "new_concepts": []}',
+        '{"title": "т", "links": [], "new_concepts": ["Нов\\ud800ое"]}',
+    ],
+)
+def test_unencodable_answer_becomes_enrich_error(answer: str) -> None:
+    """Одиночный суррогат проходит json.loads, но ломает и sqlite, и запись файла.
+
+    Без этой проверки ответ модели выходил из конвейера исключением, которое никто не
+    ловит: заметки нет, счётчик попыток не растёт, владелец не уведомлён, а платная
+    модель вызывается заново каждую минуту бесконечно.
+    """
+    enricher, _ = make(answer)
+    with pytest.raises(EnrichError, match="не кодируется"):
+        enricher.enrich("текст", [], [])

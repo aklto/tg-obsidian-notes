@@ -1455,7 +1455,7 @@ def test_validation_survives_an_unusable_answer(env: Env, answer: str) -> None:
 
 
 class FakeEnricher:
-    """Считает вызовы: обогащение обязано случиться ровно один раз на сообщение."""
+    """Запоминает аргументы: без этого _enrich_inputs не проверяется ничем."""
 
     def __init__(
         self, result: Enrichment | None = None, error: Exception | None = None
@@ -1463,11 +1463,17 @@ class FakeEnricher:
         self._result = result or Enrichment("Заголовок от модели", (), ())
         self._error = error
         self.calls = 0
+        self.candidates: list[str] = []
+        self.concepts: list[str] = []
+        self.transcripts: list[str] = []
 
     def enrich(
         self, transcript: str, candidates: Sequence[str], concepts: Sequence[str]
     ) -> Enrichment:
         self.calls += 1
+        self.transcripts.append(transcript)
+        self.candidates = list(candidates)
+        self.concepts = list(concepts)
         if self._error is not None:
             raise self._error
         return self._result
@@ -1534,7 +1540,6 @@ def test_enrichment_failure_still_produces_a_note(
         result = pipe.drive(123456789, 100)
 
     assert result.state is State.COMMITTED
-    assert result.error is None
     text = (cfg.vault_path / str(result.note_rel)).read_text(encoding="utf-8")
     assert "# цветы лучше лампочек" in text
     record = next(r for r in caplog.records if "обогащение" in r.getMessage())
@@ -1686,3 +1691,150 @@ def test_validation_drops_a_name_the_index_cannot_tokenize(env: Env) -> None:
         ensure_ascii=False,
     )
     assert validate_enrichment(raw, index, budget=5).new_concepts == ()
+
+
+def test_model_gets_candidates_and_concepts_in_the_right_places(env: Env) -> None:
+    """Аргументы можно было поменять местами, и ни один тест этого не замечал."""
+    cfg, store, index, git = env
+    store.bump_concept("PostgreSQL", "Inbox/x.md")
+    enricher = FakeEnricher()
+    pipe = Pipeline(cfg, store, index, git, enricher=enricher)
+    pipe.submit_text(123456789, 100, "текст про докер")
+    pipe.drive(123456789, 100)
+
+    assert enricher.transcripts == ["текст про докер"]
+    assert "Docker" in enricher.candidates
+    assert enricher.concepts == ["PostgreSQL"]
+    assert "PostgreSQL" not in enricher.candidates
+
+
+def test_exact_matches_come_first_among_candidates(env: Env) -> None:
+    """Дословные совпадения впереди: при лимите модель должна увидеть именно их."""
+    cfg, store, index, git = env
+    for name in ("Aaa", "Bbb"):
+        (cfg.vault_path / "Inbox" / f"{name}.md").write_text(f"# {name}\n", encoding="utf-8")
+    enricher = FakeEnricher()
+    pipe = Pipeline(cfg, store, index, git, enricher=enricher)
+    pipe.submit_text(123456789, 100, "текст про докер")
+    pipe.drive(123456789, 100)
+
+    assert enricher.candidates[0] == "Docker"
+    assert len(enricher.candidates) >= 3
+
+
+def test_candidate_list_is_capped(env: Env) -> None:
+    cfg, store, index, git = env
+    for i in range(60):
+        name = f"Z{i:03d}"
+        (cfg.vault_path / "Inbox" / f"{name}.md").write_text(f"# {name}\n", encoding="utf-8")
+    enricher = FakeEnricher()
+    pipe = Pipeline(cfg, store, index, git, enricher=enricher)
+    pipe.submit_text(123456789, 100, "текст")
+    pipe.drive(123456789, 100)
+
+    assert len(enricher.candidates) == 50
+
+
+def test_merged_links_are_capped_with_model_suggestions_first(env: Env) -> None:
+    """Срез по бюджету в слиянии: дословное совпадение идёт после предложений модели."""
+    cfg, store, index, git = env
+    names = [f"Заметка{i}" for i in range(cfg.max_links_per_note)]
+    for name in names:
+        (cfg.vault_path / "Inbox" / f"{name}.md").write_text(f"# {name}\n", encoding="utf-8")
+    index.rebuild()
+    enricher = FakeEnricher(Enrichment("Про всё", tuple(names), ()))
+    pipe = Pipeline(cfg, store, index, git, enricher=enricher)
+    pipe.submit_text(123456789, 100, "про докер")
+    result = pipe.drive(123456789, 100)
+
+    assert list(result.links) == names
+    assert "Docker" not in result.links
+
+
+def test_a_link_found_by_both_the_model_and_the_text_appears_once(env: Env) -> None:
+    cfg, store, index, git = env
+    enricher = FakeEnricher(Enrichment("Про докер", ("Docker",), ()))
+    pipe = Pipeline(cfg, store, index, git, enricher=enricher)
+    pipe.submit_text(123456789, 100, "про докер")
+    result = pipe.drive(123456789, 100)
+
+    assert list(result.links) == ["Docker"]
+
+
+def test_a_new_concept_reaches_the_note_as_a_link(env: Env) -> None:
+    cfg, store, index, git = env
+    enricher = FakeEnricher(Enrichment("Про базы", (), ("Совсем новое",)))
+    pipe = Pipeline(cfg, store, index, git, enricher=enricher)
+    pipe.submit_text(123456789, 100, "ставил базу")
+    result = pipe.drive(123456789, 100)
+
+    assert "Совсем новое" in result.links
+    text = (cfg.vault_path / str(result.note_rel)).read_text(encoding="utf-8")
+    assert "[[Совсем новое]]" in text
+
+
+def test_a_non_enrich_error_does_not_cost_a_second_model_call(env: Env) -> None:
+    """Главная находка ревью: узкий except давал бесконечный платный цикл.
+
+    Исключение не типа EnrichError выходило из drive, сообщение оставалось без
+    заметки, attempts не рос, уведомление не срабатывало, а resume_all гасил ошибку
+    и звал модель заново каждую минуту.
+    """
+    cfg, store, index, git = env
+    enricher = FakeEnricher(error=ValueError("чужая реализация сломалась"))
+    pipe = Pipeline(cfg, store, index, git, enricher=enricher)
+    pipe.submit_text(123456789, 100, "цветы лучше лампочек")
+
+    first = pipe.drive(123456789, 100)
+    assert first.state is State.COMMITTED
+    pipe.resume_all()
+    pipe.drive(123456789, 100)
+    assert enricher.calls == 1
+    text = (cfg.vault_path / str(first.note_rel)).read_text(encoding="utf-8")
+    assert "# цветы лучше лампочек" in text
+
+
+def test_an_unstorable_answer_does_not_cost_a_second_model_call(env: Env) -> None:
+    """Сбой сохранения ответа тоже обязан означать «пробовали».
+
+    Запись заметки заодно обрывается: иначе заметка пишется в том же проходе, и повтор
+    уже нечего было бы считать.
+    """
+    cfg, store, index, git = env
+    enricher = FakeEnricher()
+    pipe = Pipeline(cfg, store, index, git, enricher=enricher)
+    pipe.submit_text(123456789, 100, "цветы лучше лампочек")
+
+    real = store.set_state
+    payload_failures: list[object] = []
+
+    def fail(*args: object, **kwargs: object) -> None:
+        if "enrichment" in kwargs:
+            payload_failures.append(kwargs)
+            raise UnicodeEncodeError("utf-8", "x", 0, 1, "surrogates not allowed")
+        if State.NOTED in args:
+            raise RuntimeError("процесс убит после обогащения")
+        real(*args, **kwargs)  # type: ignore[arg-type]
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(store, "set_state", fail)
+        with pytest.raises(RuntimeError, match="процесс убит"):
+            pipe.drive(123456789, 100)
+
+    assert payload_failures, "ветка сохранения ответа не выполнялась"
+    stored = store.get(123456789, 100)
+    assert stored is not None and stored.state is State.ENRICHED
+    result = pipe.drive(123456789, 100)
+    assert result.state is State.COMMITTED
+    assert enricher.calls == 1
+
+
+@pytest.mark.parametrize("transcript", ["", "   ", "\n\t "])
+def test_a_blank_transcript_does_not_reach_the_model(env: Env, transcript: str) -> None:
+    """Защита на пустую строку не ловила пробельную: вызов был платным и бессмысленным."""
+    cfg, store, index, git = env
+    enricher = FakeEnricher()
+    pipe = Pipeline(cfg, store, index, git, enricher=enricher)
+    pipe.submit_text(123456789, 100, transcript)
+    pipe.drive(123456789, 100)
+    assert enricher.calls == 0

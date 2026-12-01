@@ -1,0 +1,71 @@
+#!/bin/bash
+# Подтягивает заметки бота в vault на рабочей машине.
+#
+# Зачем отдельный агент, если у obsidian-git есть автопул: плагин тянет только пока
+# Obsidian открыт, и только с теми настройками, которые прочитал при загрузке. Правка
+# настроек на запущенном приложении не действует до перезапуска — именно так петля
+# рвётся незаметно: бот пушит, в GitHub всё есть, а на машине ничего не появляется.
+# Агент от состояния Obsidian не зависит, а файловый наблюдатель Obsidian подхватывает
+# появившиеся файлы сам.
+#
+# Пишет только тогда, когда что-то произошло: тишина в логе значит, что всё в порядке.
+set -uo pipefail
+
+VAULT="${1:?укажите путь к vault}"
+BRANCH="${2:-main}"
+export PATH="/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin"
+
+log() { printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*"; }
+
+cd "$VAULT" 2>/dev/null || { log "нет каталога $VAULT"; exit 1; }
+
+# Один экземпляр за раз: интервал агента короче, чем сетевой таймаут git. Замок на
+# mkdir, а не flock: flock есть в util-linux, но не в macOS, и попытка им
+# воспользоваться привела бы к молчаливому выходу на каждом проходе. Каталог,
+# оставшийся от убитого процесса, снимается по возрасту, иначе он заблокировал бы
+# подтягивание навсегда.
+LOCK="${TMPDIR:-/tmp}/vault-pull.lock"
+if ! mkdir "$LOCK" 2>/dev/null; then
+  if [ -n "$(find "$LOCK" -maxdepth 0 -mmin +10 2>/dev/null)" ]; then
+    log "снимаю залипший замок"
+    rmdir "$LOCK" 2>/dev/null
+    mkdir "$LOCK" 2>/dev/null || exit 0
+  else
+    exit 0
+  fi
+fi
+trap 'rmdir "$LOCK" 2>/dev/null' EXIT
+
+GIT_TERMINAL_PROMPT=0 \
+GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ConnectTimeout=15" \
+  git fetch --quiet origin "$BRANCH" 2>/dev/null || exit 0
+
+LOCAL=$(git rev-parse HEAD)
+REMOTE=$(git rev-parse "origin/$BRANCH")
+[ "$LOCAL" = "$REMOTE" ] && exit 0
+
+# Уже впереди удалённой — ничего тянуть не нужно, свои коммиты уедут при пуше.
+if git merge-base --is-ancestor "$REMOTE" HEAD; then
+  exit 0
+fi
+
+# Чистый случай: локальных коммитов нет, значит быстрая перемотка без слияния.
+if git merge-base --is-ancestor HEAD "$REMOTE"; then
+  if out=$(git merge --ff-only "$REMOTE" 2>&1); then
+    log "перемотано на $(git rev-parse --short HEAD): $(git log --format=%s -1)"
+  else
+    # Чаще всего это грязное дерево или index.lock от автокоммита плагина.
+    log "перемотка не прошла, повторю на следующем проходе: ${out//$'\n'/ }"
+  fi
+  exit 0
+fi
+
+# Истории разошлись: у машины есть свои коммиты. Заметки бота и правки человека лежат
+# в разных файлах, поэтому слияние проходит без конфликта. Если всё же не прошло —
+# не трогаем ничего и оставляем это человеку, а не разруливаем сами.
+if out=$(git merge --no-edit "$REMOTE" 2>&1); then
+  log "слито с $BRANCH: $(git rev-parse --short HEAD)"
+else
+  git merge --abort 2>/dev/null
+  log "слияние не прошло, нужно разобраться руками: ${out//$'\n'/ }"
+fi

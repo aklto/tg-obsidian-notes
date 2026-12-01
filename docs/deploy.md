@@ -158,10 +158,58 @@ ssh $PI -t 'systemctl --user disable --now tg-obsidian && rm -f ~/.config/system
 
 ## 6. Сторона мака
 
-Уже сделано: `autoPullInterval` в настройках obsidian-git переключён с 0 на 1.
-Без этого заметки от бота не появляются в Obsidian — именно так умерла
-предыдущая версия системы. Если Obsidian был запущен во время правки, его надо
-перезапустить, чтобы плагин перечитал настройки.
+Заметку мало запушить — её надо подтянуть на машину, где ты её читаешь. Именно
+здесь умерла предыдущая версия системы: она коммитила каждые пять минут и не
+тянула никогда.
+
+Автопул obsidian-git для этого недостаточен, и не из-за настройки. Плагин тянет
+только пока Obsidian открыт, и только с теми настройками, которые прочитал при
+загрузке: правка настроек на запущенном приложении не действует до перезапуска.
+Петля рвётся молча — бот пушит, в GitHub всё есть, на машине ничего не появляется,
+и ни одна сторона об этом не сообщает.
+
+Поэтому подтягиванием занимается отдельный агент launchd, не зависящий от
+Obsidian. Файлы, появившиеся в каталоге vault, Obsidian подхватывает сам своим
+файловым наблюдателем.
+
+```bash
+mkdir -p ~/.local/bin ~/Library/LaunchAgents ~/Library/Logs
+install -m 755 deploy/mac/vault-pull ~/.local/bin/vault-pull
+```
+
+```bash
+sed -e "s|__LABEL__|local.vault-pull|g" -e "s|__SCRIPT__|$HOME/.local/bin/vault-pull|g" -e "s|__VAULT__|<путь к vault>|g" -e "s|__LOG__|$HOME/Library/Logs/vault-pull.log|g" deploy/mac/vault-pull.plist.template > ~/Library/LaunchAgents/local.vault-pull.plist && plutil -lint ~/Library/LaunchAgents/local.vault-pull.plist
+```
+
+```bash
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.vault-pull.plist && launchctl print gui/$(id -u)/local.vault-pull | grep -E 'runs =|last exit code'
+```
+
+Что делает скрипт и чего не делает. Он только подтягивает: коммитить и пушить
+правки, сделанные на машине, остаётся задачей obsidian-git. Расхождение
+определяется по происхождению коммитов, а не по коду возврата: когда локальных
+коммитов нет, это быстрая перемотка; когда есть — слияние, которое проходит без
+конфликта, потому что заметки бота и правки человека лежат в разных файлах. Если
+слияние всё же не прошло, скрипт делает `merge --abort` и пишет об этом в лог,
+вместо того чтобы разруливать конфликт сам.
+
+Замок одного экземпляра сделан на `mkdir`, а не на `flock`: `flock` входит в
+util-linux и на macOS отсутствует, так что попытка им воспользоваться дала бы
+молчаливый выход на каждом проходе. Каталог замка, оставшийся от убитого
+процесса, снимается по возрасту.
+
+Лог пишется только когда что-то произошло: тишина в `~/Library/Logs/vault-pull.log`
+означает, что всё в порядке.
+
+```bash
+tail -f ~/Library/Logs/vault-pull.log
+```
+
+Снять агент, если понадобится:
+
+```bash
+launchctl bootout gui/$(id -u)/local.vault-pull && rm ~/Library/LaunchAgents/local.vault-pull.plist
+```
 
 ## 7. Проверка живьём
 

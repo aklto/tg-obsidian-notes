@@ -5,8 +5,8 @@
 
 Наружу из модуля выходит только AsrError: ошибка провайдера, таймаут, нет
 файла и сбой нарезки аудио (AudioError) приходят одним типом. Исходное аудио
-модуль никогда не удаляет: куски лежат во временном каталоге, который
-удаляется целиком.
+модуль никогда не удаляет: каждый кусок создаётся во временном каталоге и
+удаляется сразу после своего запроса, а каталог — целиком.
 """
 
 from __future__ import annotations
@@ -17,9 +17,16 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO, Protocol, cast
 
-from .audio import AudioError, join_transcripts, split_wav
+from .audio import AudioError, chunk_count, extract_chunk, join_transcripts, probe_duration
 
 _OVERLAP_S = 2
+# Куски уезжают в FLAC, а не в raw PCM: сжатие без потерь, поэтому точность не
+# меняется вообще, а запрос вместо ~19 МБ на десять минут весит ~10 МБ. Это
+# держит chunk_s=600 (на нём построены индексы маркеров пропуска и доказательства
+# покрытия хвоста) и не упирается в неподтверждённый 20-мегабайтный предел
+# провайдера и в таймаут запроса на домашнем канале.
+_CHUNK_CODEC = "flac"
+_CHUNK_SUFFIX = ".flac"
 
 
 @dataclass(frozen=True)
@@ -89,19 +96,32 @@ class OpenAiAsr:
             raise AsrError(f"нет файла для распознавания: {wav_path}")
         started = time.monotonic()
         try:
-            # split_wav может вернуть [wav_path] без изменений, поэтому удалять
-            # можно только весь временный каталог, но не отдельные куски.
             with tempfile.TemporaryDirectory() as tmp:
-                parts = split_wav(
-                    wav_path, Path(tmp), chunk_s=self._chunk_s, overlap_s=_OVERLAP_S
+                count = chunk_count(
+                    probe_duration(wav_path), chunk_s=self._chunk_s, overlap_s=_OVERLAP_S
                 )
                 texts: list[str] = []
-                for index, part in enumerate(parts):
+                for index in range(count):
                     # Запросы идут в потоке цикла событий: общий срок не даёт
                     # длинной записи заблокировать приём сообщений на десятки минут.
                     if index and time.monotonic() - started >= self._deadline_s:
                         raise AsrError("превышен общий срок распознавания")
-                    texts.append(self._one(part, lang_hint))
+                    # Кусок создаётся, отправляется и удаляется: в каталоге лежит
+                    # не больше одного, иначе длинная запись дублировалась бы в tmpfs.
+                    part = extract_chunk(
+                        wav_path,
+                        Path(tmp),
+                        index,
+                        count,
+                        chunk_s=self._chunk_s,
+                        overlap_s=_OVERLAP_S,
+                        codec=_CHUNK_CODEC,
+                        suffix=_CHUNK_SUFFIX,
+                    )
+                    try:
+                        texts.append(self._one(part, lang_hint))
+                    finally:
+                        part.unlink(missing_ok=True)
         except AudioError as exc:
             raise AsrError(f"не удалось подготовить аудио: {exc}") from exc
         except OSError as exc:

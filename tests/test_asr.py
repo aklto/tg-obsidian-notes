@@ -223,6 +223,101 @@ def test_custom_model_is_used_and_reported(tmp_path: Path):
     assert out.engine == "other-model"
 
 
+class CountingTranscriptions(FakeTranscriptions):
+    """Запоминает, сколько файлов лежало в каталоге кусков на момент запроса."""
+
+    def __init__(self, outcomes: list[object]):
+        super().__init__(outcomes)
+        self.siblings: list[int] = []
+        self.names: list[str] = []
+
+    def create(self, **kwargs: object) -> object:
+        handle = kwargs["file"]
+        path = Path(handle.name)  # type: ignore[union-attr]
+        self.siblings.append(len(list(path.parent.iterdir())))
+        self.names.append(path.name)
+        return super().create(**kwargs)
+
+
+class CountingClient:
+    def __init__(self, outcomes: list[object]):
+        self.transcriptions = CountingTranscriptions(outcomes)
+        self.audio = FakeAudio(self.transcriptions)
+
+
+def test_only_one_chunk_exists_on_disk_at_a_time(tmp_path: Path):
+    wav = make_tone(tmp_path / "a.wav", 25)
+    client = CountingClient([Resp("one"), Resp("two"), Resp("three")])
+    out = OpenAiAsr("key", client=client, chunk_s=10).transcribe(wav)
+    assert out.text == "one two three"
+    assert len(client.transcriptions.siblings) >= 3
+    assert client.transcriptions.siblings == [1] * len(client.transcriptions.siblings)
+
+
+def test_chunks_are_uploaded_as_flac(tmp_path: Path):
+    wav = make_tone(tmp_path / "a.wav", 2)
+    client = CountingClient([Resp("x")])
+    OpenAiAsr("key", client=client).transcribe(wav)
+    assert client.transcriptions.names[0].endswith(".flac")
+
+
+def test_uploaded_chunk_is_real_lossless_flac_and_smaller_than_wav(tmp_path: Path):
+    wav = make_tone(tmp_path / "a.wav", 20)
+    sizes: list[int] = []
+    codecs: list[str] = []
+
+    class Inspecting(FakeTranscriptions):
+        def create(self, **kwargs: object) -> object:
+            path = Path(kwargs["file"].name)  # type: ignore[union-attr]
+            sizes.append(path.stat().st_size)
+            codecs.append(
+                subprocess.run(
+                    [
+                        "ffprobe",
+                        "-v",
+                        "error",
+                        "-select_streams",
+                        "a:0",
+                        "-show_entries",
+                        "stream=codec_name",
+                        "-of",
+                        "csv=p=0",
+                        str(path),
+                    ],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                ).stdout.strip()
+            )
+            return super().create(**kwargs)
+
+    client = FakeClient([Resp("x")])
+    client.transcriptions = Inspecting([Resp("x")])
+    client.audio = FakeAudio(client.transcriptions)
+    OpenAiAsr("key", client=client).transcribe(wav)
+    assert codecs == ["flac"]
+    assert sizes[0] < wav.stat().st_size
+
+
+def test_chunk_files_do_not_outlive_their_request(tmp_path: Path):
+    wav = make_tone(tmp_path / "a.wav", 25)
+    leftovers: list[list[str]] = []
+
+    class Watching(FakeTranscriptions):
+        def create(self, **kwargs: object) -> object:
+            path = Path(kwargs["file"].name)  # type: ignore[union-attr]
+            leftovers.append(sorted(p.name for p in path.parent.iterdir()))
+            return super().create(**kwargs)
+
+    client = FakeClient([Resp("a"), Resp("b"), Resp("c")])
+    client.transcriptions = Watching([Resp("a"), Resp("b"), Resp("c")])
+    client.audio = FakeAudio(client.transcriptions)
+    OpenAiAsr("key", client=client, chunk_s=10).transcribe(wav)
+    # Каждый запрос видит только свой кусок: предыдущие уже удалены.
+    assert [len(names) for names in leftovers] == [1, 1, 1]
+    assert wav.exists()
+
+
 def test_real_client_gets_explicit_timeout_and_bounded_retries():
     asr = OpenAiAsr("test-key", timeout_s=7.0, max_retries=1)
     assert asr._client.timeout == 7.0  # type: ignore[attr-defined]

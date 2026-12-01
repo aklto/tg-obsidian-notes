@@ -564,6 +564,30 @@ async def test_oversized_voice_gets_clear_reply_without_download() -> None:
     msg.answer.assert_awaited_once_with(TOO_BIG_REPLY)
 
 
+async def test_too_long_voice_is_refused_before_download() -> None:
+    pipe = _voice_pipeline()
+    on_voice = _handlers(build_dispatcher(CFG, pipe))[1]
+    msg = _voice_message(duration=bot.MAX_VOICE_DURATION_S + 1, file_size=None)
+    await on_voice(msg)
+    msg.bot.get_file.assert_not_awaited()
+    assert msg.downloaded == []
+    pipe.submit_voice.assert_not_called()
+    pipe.drive.assert_not_called()
+    msg.answer.assert_awaited_once_with(bot.TOO_LONG_REPLY)
+
+
+async def test_voice_at_the_duration_limit_is_still_processed() -> None:
+    pipe = _voice_pipeline()
+    on_voice = _handlers(build_dispatcher(CFG, pipe))[1]
+    msg = _voice_message(duration=bot.MAX_VOICE_DURATION_S)
+    await on_voice(msg)
+    pipe.submit_voice.assert_called_once()
+
+
+def test_duration_cap_is_half_an_hour() -> None:
+    assert bot.MAX_VOICE_DURATION_S == 30 * 60
+
+
 async def test_download_failure_gets_clear_reply_not_traceback() -> None:
     from aiogram.exceptions import TelegramAPIError
 

@@ -56,6 +56,18 @@ DOWNLOAD_FAILED_REPLY = (
 # проверялось на практике. Превышение всё равно даёт понятный ответ, а не traceback.
 MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024
 
+# Размер сам по себе длину не ограничивает: 20 МБ моно на 8–16 кбит/с — это 3–6 часов,
+# а конвертация раздувает такую запись до 16 кГц PCM (32 КБ/с, то есть ~690 МБ за шесть
+# часов) во временном каталоге, который на Debian 13 лежит в tmpfs, то есть в памяти.
+# Полчаса — осознанный предел: это ~58 МБ промежуточного wav и три запроса к провайдеру,
+# что уже на границе допустимой блокировки потока цикла событий, а диктовка длиннее
+# получаса — это не голосовая заметка. Проверяется до скачивания.
+MAX_VOICE_DURATION_S = 30 * 60
+TOO_LONG_REPLY = (
+    f"Запись длиннее {MAX_VOICE_DURATION_S // 60} минут я не обрабатываю: "
+    "заметка не создана. Раздели её на части и отправь по частям."
+)
+
 # Два разных отказа требуют двух разных советов. До того, как submit_* вернул
 # управление, строки в базе нет: повтор безопасен и нужен. После — строка есть,
 # resume_all доиграет её из любого состояния, а повтор приедет с новым message_id,
@@ -217,8 +229,12 @@ def build_dispatcher(cfg: Config, pipeline: Pipeline) -> Dispatcher:
         bot_obj = message.bot
         if media is None or bot_obj is None:
             return
+        if media.duration is not None and media.duration > MAX_VOICE_DURATION_S:
+            log.warning("отклонена запись длиной %s с", media.duration)
+            await _answer(message, TOO_LONG_REPLY)
+            return
         if media.file_size is not None and media.file_size > MAX_DOWNLOAD_BYTES:
-            await message.answer(TOO_BIG_REPLY)
+            await _answer(message, TOO_BIG_REPLY)
             return
 
         name = getattr(media, "file_name", None) or ""

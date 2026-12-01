@@ -12,6 +12,10 @@
 Куски перекрываются на overlap_s секунд: слово, произнесённое на стыке, иначе
 разрезалось бы пополам и терялось в обоих кусках. Дубли на стыке остаются в
 тексте осознанно; убирать их не нужно (YAGNI), хватает того, что слово цело.
+
+Куски выдаются по одному (``chunk_count`` + ``extract_chunk``): на целевой машине
+временный каталог лежит в tmpfs, и материализовать сразу все куски значило бы
+держать в памяти вторую копию всей записи.
 """
 
 from __future__ import annotations
@@ -120,6 +124,71 @@ def convert_to_wav16k(src: Path, dst: Path) -> None:
         raise
 
 
+def _validate_chunking(chunk_s: int, overlap_s: int) -> None:
+    if chunk_s <= 0 or overlap_s < 0 or overlap_s >= chunk_s:
+        # Отрицательное перекрытие оставило бы между кусками дыры.
+        raise AudioError("нужно 0 <= overlap_s < chunk_s")
+
+
+def chunk_count(duration: float, *, chunk_s: int = 600, overlap_s: int = 2) -> int:
+    """Сколько кусков нужно, чтобы покрыть запись целиком.
+
+    Кусок i покрывает [i*step, i*step + chunk_s]. Последний (i = count - 1)
+    кончается на count*step + overlap_s >= duration, потому что
+    count >= (duration - overlap_s) / step. Хвост не теряется.
+    """
+    _validate_chunking(chunk_s, overlap_s)
+    if duration <= chunk_s:
+        return 1
+    step = chunk_s - overlap_s
+    count = math.ceil((duration - overlap_s) / step)
+    # Хвост короче _MIN_TAIL_S провайдер может отвергнуть как пустой файл.
+    # Последний кусок читается до конца потока, так что при слиянии он сам
+    # захватывает этот хвост.
+    if count > 1 and duration - (count - 1) * step < _MIN_TAIL_S:
+        count -= 1
+    return count
+
+
+def extract_chunk(
+    src: Path,
+    out_dir: Path,
+    index: int,
+    count: int,
+    *,
+    chunk_s: int = 600,
+    overlap_s: int = 2,
+    codec: str | None = None,
+    suffix: str = ".wav",
+) -> Path:
+    """Вырезает ровно один кусок, не материализуя остальные.
+
+    Нарезка по одному куску существует ради памяти: на целевой машине /tmp — это
+    tmpfs, то есть резидентная память, и сразу все куски длинной записи весили бы
+    там столько же, сколько сама запись. ``index`` и ``count`` — те же, что в
+    ``chunk_count``, поэтому смещения и индексы совпадают с нарезкой целиком.
+    """
+    _validate_chunking(chunk_s, overlap_s)
+    try:
+        out_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise AudioError(f"не удалось создать каталог {out_dir}: {exc}") from exc
+    step = chunk_s - overlap_s
+    dst = out_dir / f"{src.stem}.part{index:03d}{suffix}"
+    # У последнего куска нет -t: он читает до конца потока и не зависит от
+    # того, насколько честно заголовок контейнера указывает длительность.
+    length = [] if index == count - 1 else ["-t", f"{chunk_s}"]
+    encode = ["-c:a", codec] if codec else []
+    _run(
+        [
+            "ffmpeg", "-nostdin", "-loglevel", "error", "-y",
+            "-ss", f"{index * step}", *length, "-i", str(src),
+            "-ac", "1", "-ar", "16000", "-sample_fmt", "s16", *encode, str(dst),
+        ]
+    )  # fmt: skip
+    return dst
+
+
 def split_wav(
     src: Path, out_dir: Path, *, chunk_s: int = 600, overlap_s: int = 2
 ) -> list[Path]:
@@ -127,44 +196,17 @@ def split_wav(
 
     Возвращаемый список может быть ровно [src]: вызывающий должен удалять
     out_dir целиком и не удалять возвращённые пути по одному, иначе пропадёт
-    исходный файл.
+    исходный файл. Материализует все куски сразу, поэтому распознавание ходит
+    не сюда, а в ``chunk_count`` и ``extract_chunk``.
     """
-    if chunk_s <= 0 or overlap_s < 0 or overlap_s >= chunk_s:
-        # Отрицательное перекрытие оставило бы между кусками дыры.
-        raise AudioError("нужно 0 <= overlap_s < chunk_s")
     duration = probe_duration(src)
+    count = chunk_count(duration, chunk_s=chunk_s, overlap_s=overlap_s)
     if duration <= chunk_s:
         return [src]
-
-    try:
-        out_dir.mkdir(parents=True, exist_ok=True)
-    except OSError as exc:
-        raise AudioError(f"не удалось создать каталог {out_dir}: {exc}") from exc
-    step = chunk_s - overlap_s
-    # Кусок i покрывает [i*step, i*step + chunk_s]. Последний (i = count - 1)
-    # кончается на count*step + overlap_s >= duration, потому что
-    # count >= (duration - overlap_s) / step. Хвост не теряется.
-    count = math.ceil((duration - overlap_s) / step)
-    # Хвост короче _MIN_TAIL_S провайдер может отвергнуть как пустой файл.
-    # Последний кусок читается до конца потока, так что при слиянии он сам
-    # захватывает этот хвост.
-    if count > 1 and duration - (count - 1) * step < _MIN_TAIL_S:
-        count -= 1
-    parts: list[Path] = []
-    for i in range(count):
-        dst = out_dir / f"{src.stem}.part{i:03d}.wav"
-        # У последнего куска нет -t: он читает до конца потока и не зависит от
-        # того, насколько честно заголовок контейнера указывает длительность.
-        length = [] if i == count - 1 else ["-t", f"{chunk_s}"]
-        _run(
-            [
-                "ffmpeg", "-nostdin", "-loglevel", "error", "-y",
-                "-ss", f"{i * step}", *length, "-i", str(src),
-                "-ac", "1", "-ar", "16000", "-sample_fmt", "s16", str(dst),
-            ]
-        )  # fmt: skip
-        parts.append(dst)
-    return parts
+    return [
+        extract_chunk(src, out_dir, i, count, chunk_s=chunk_s, overlap_s=overlap_s)
+        for i in range(count)
+    ]
 
 
 def join_transcripts(parts: list[str]) -> str:

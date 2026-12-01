@@ -104,6 +104,14 @@ class VaultGit:
         """Без лока: вызывается из методов, которые лок уже держат."""
         return self._checked("rev-parse", "HEAD").stdout.strip()
 
+    def _current_branch(self) -> str:
+        """Без лока: вызывается из методов, которые лок уже держат.
+
+        У отсоединённого HEAD отдаёт строку ``HEAD``, то есть никогда не совпадёт
+        с именем ветки — так и нужно, коммитить туда нельзя.
+        """
+        return self._checked("rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+
     def _is_ancestor(self, ancestor: str, descendant: str) -> bool:
         proc = self._run("merge-base", "--is-ancestor", ancestor, descendant)
         if proc.returncode in (0, 1):
@@ -120,6 +128,18 @@ class VaultGit:
         проблема, а не нарушение инварианта, и останавливать из-за неё бота нельзя.
         """
         with self._lock:
+            # Чужая ветка — худшая из возможных поломок, и притом тихая: commit ушёл бы
+            # в неё, `push <remote> <branch>` отдал бы «Everything up-to-date» с кодом 0,
+            # а origin/<branch> так и остался бы предком HEAD, то есть проверка
+            # расхождения ниже тоже промолчала бы. Владелец получал бы «заметка
+            # сохранена», пока заметки не уезжают вообще. Повод поправимый, поэтому это
+            # остановка, а не отказ: вернёшь нужную ветку — бот догонит сам.
+            head = self._current_branch()
+            if head != self._branch:
+                raise InvariantViolation(
+                    f"клон на ветке {head}, а синхронизируется {self._branch}: "
+                    f"коммит остался бы в {head} и никогда не уехал в {self._remote}"
+                )
             self._checked("fetch", self._remote, self._branch, timeout=_NETWORK_TIMEOUT)
             upstream = f"{self._remote}/{self._branch}"
             if self._is_ancestor(upstream, "HEAD"):

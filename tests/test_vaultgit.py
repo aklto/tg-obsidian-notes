@@ -211,3 +211,35 @@ def test_missing_git_binary_becomes_giterror(
 def test_describe_skips_config_prefix() -> None:
     args = ("-c", "user.name=x", "-c", "user.email=y", "commit", "-m", "m")
     assert _describe(args) == "commit"
+
+
+def test_wrong_branch_is_a_halt_not_a_silent_success(repos: tuple[Path, Path, Path]) -> None:
+    """Худшая из поломок, и притом совершенно тихая.
+
+    Коммит ушёл бы в чужую ветку, ``push origin main`` ответил бы «Everything
+    up-to-date», origin/main остался бы предком HEAD — и владелец получал бы
+    «заметка сохранена» на заметки, которых в origin нет.
+    """
+    _, pi, _ = repos
+    run(pi, "checkout", "-q", "-b", "experiment")
+
+    with pytest.raises(InvariantViolation) as caught:
+        git(pi).fetch_and_fast_forward()
+
+    assert "experiment" in str(caught.value)
+    assert "main" in str(caught.value)
+
+
+def test_detached_head_is_also_a_halt(repos: tuple[Path, Path, Path]) -> None:
+    _, pi, _ = repos
+    run(pi, "checkout", "-q", "--detach", "HEAD")
+
+    with pytest.raises(InvariantViolation):
+        git(pi).fetch_and_fast_forward()
+
+
+def test_right_branch_passes_the_check(repos: tuple[Path, Path, Path]) -> None:
+    """Проверка не должна мешать нормальной работе."""
+    _, pi, _ = repos
+    git(pi).fetch_and_fast_forward()
+    assert run(pi, "rev-parse", "--abbrev-ref", "HEAD") == "main"

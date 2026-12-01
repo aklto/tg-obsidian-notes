@@ -821,12 +821,36 @@ def test_duration_matches_rejects_gross_mismatch_both_ways(env: Env, tmp_path: P
     assert not pipe.duration_matches(ogg, 3.0)
 
 
-def test_duration_tolerance_scales_for_long_recordings(env: Env, tmp_path: Path) -> None:
+def test_duration_tolerance_is_flat_not_proportional(env: Env, tmp_path: Path) -> None:
     cfg, store, index, git = env
     pipe = Pipeline(cfg, store, index, git)
     ogg = _tone(tmp_path / "v.ogg", seconds=100, codec="libopus")
     assert pipe.duration_matches(ogg, 101.5)
+    # Пропорциональный допуск (2% = 2.05 с) отверг бы, плоские 3 с принимают.
+    assert pipe.duration_matches(ogg, 102.5)
     assert not pipe.duration_matches(ogg, 110.0)
+
+
+def test_long_recording_loses_no_more_than_the_flat_tolerance(
+    env: Env, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Главный случай: 600 с заявлено, 589 с на диске — 11 секунд речи пропало."""
+    cfg, store, index, git = env
+    pipe = Pipeline(cfg, store, index, git)
+    probe = tmp_path / "v.ogg"
+    probe.write_bytes(b"probe is faked")
+    actual = 0.0
+
+    def fake_probe(_path: Path) -> float:
+        return actual
+
+    monkeypatch.setattr("tgobsidian.pipeline.probe_duration", fake_probe)
+    actual = 589.0
+    assert not pipe.duration_matches(probe, 600.0)
+    actual = 2360.0
+    assert not pipe.duration_matches(probe, 2400.0)
+    actual = 598.0
+    assert pipe.duration_matches(probe, 600.0)
 
 
 def test_duration_matches_propagates_audio_error_for_garbage(env: Env, tmp_path: Path) -> None:

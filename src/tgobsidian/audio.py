@@ -24,9 +24,10 @@ from pathlib import Path
 # таймаут, и stdin закрыт, чтобы он не ждал ввода. Урок из git-слоя.
 _FFMPEG_TIMEOUT = 120.0
 _STDERR_LIMIT = 500
-# Допустимая потеря при конвертации: не меньше секунды или 1% длины.
-_LOSS_MIN_S = 1.0
-_LOSS_FRACTION = 0.01
+# Допустимая потеря при конвертации — плоские две секунды, без доли длины.
+# Процент корректировал бы не то: расхождение между контейнерами абсолютное, а
+# пропорциональный допуск молча разрешал бы на часовой записи потерять полминуты речи.
+_LOSS_MAX_S = 2.0
 _MIN_TAIL_S = 0.5
 
 
@@ -110,7 +111,7 @@ def convert_to_wav16k(src: Path, dst: Path) -> None:
             ]
         )  # fmt: skip
         dst_duration = probe_duration(dst)
-        if dst_duration < src_duration - max(_LOSS_MIN_S, _LOSS_FRACTION * src_duration):
+        if dst_duration < src_duration - _LOSS_MAX_S:
             raise AudioError(
                 f"результат короче источника: {dst_duration:.2f} с вместо {src_duration:.2f} с"
             )

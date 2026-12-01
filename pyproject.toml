@@ -36,9 +36,13 @@ select = ["E", "F", "W", "I", "N", "UP", "B", "C4", "SIM", "RET", "PTH", "RUF"]
 # Русский текст в докстринге, комментариях и сообщениях об ошибках asr.py — по той же причине.
 "src/tgobsidian/asr.py" = ["RUF001", "RUF002", "RUF003"]
 "src/tgobsidian/bot.py" = ["RUF001", "RUF002", "RUF003"]
-"tests/test_bot.py" = ["RUF001"]
+# Русские тексты и комментарии в тестах содержат буквы, визуально неотличимые
+# от латинских, — по той же причине, что и в самих модулях.
+"tests/test_bot.py" = ["RUF001", "RUF002", "RUF003"]
+"tests/test_pipeline.py" = ["RUF001", "RUF002", "RUF003"]
+"tests/test_audio.py" = ["RUF001", "RUF002", "RUF003"]
 # Маркер пропуска содержит тире в диапазоне времени.
-"tests/test_asr.py" = ["RUF001"]
+"tests/test_asr.py" = ["RUF001", "RUF002", "RUF003"]
 
 [tool.mypy]
 python_version = "3.13"

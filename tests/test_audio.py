@@ -105,7 +105,7 @@ def test_join_transcripts_joins_with_single_space() -> None:
 
 
 def test_join_transcripts_skips_empty_parts() -> None:
-    assert join_transcripts(["а", "", "  ", "б"]) == "а б"  # noqa: RUF001
+    assert join_transcripts(["а", "", "  ", "б"]) == "а б"
 
 
 @pytest.mark.parametrize(("chunk_s", "overlap_s"), [(10, 10), (10, 11), (10, -1), (0, 0)])
@@ -144,6 +144,25 @@ def test_convert_detects_mid_stream_corruption(tmp_path: Path) -> None:
     with pytest.raises(AudioError, match="короче"):
         convert_to_wav16k(src, dst)
     assert not dst.exists()
+
+
+def test_convert_loss_tolerance_is_flat_not_proportional(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """На часовой записи 1% — это 36 секунд речи, которых в заметке не будет."""
+    src = tmp_path / "a.ogg"
+    src.write_bytes(b"ffmpeg is faked")
+    dst = tmp_path / "out.wav"
+    durations = iter([600.0, 596.0])
+
+    monkeypatch.setattr(audio, "probe_duration", lambda _p: next(durations))
+    monkeypatch.setattr(
+        audio,
+        "_run",
+        lambda args, **kwargs: subprocess.CompletedProcess(args, 0, "", ""),
+    )
+    with pytest.raises(AudioError, match="короче"):
+        convert_to_wav16k(src, dst)
 
 
 def test_convert_removes_partial_output_on_failure(tmp_path: Path) -> None:

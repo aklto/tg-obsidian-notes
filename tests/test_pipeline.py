@@ -1,3 +1,4 @@
+import json
 import logging
 import shutil
 import subprocess
@@ -11,6 +12,7 @@ import pytest
 from tgobsidian.asr import AsrError, Transcript
 from tgobsidian.audio import AudioError
 from tgobsidian.config import Config
+from tgobsidian.enrich import Enrichment
 from tgobsidian.index import VaultIndex
 from tgobsidian.pipeline import (
     ASR_MAX_ATTEMPTS,
@@ -18,6 +20,7 @@ from tgobsidian.pipeline import (
     MIN_FREE_BYTES,
     Pipeline,
     Result,
+    validate_enrichment,
 )
 from tgobsidian.store import State, Store
 from tgobsidian.vaultgit import GitError, InvariantViolation, PushFailed, VaultGit
@@ -1166,3 +1169,125 @@ def test_note_carries_its_human_title_as_alias(env: Env) -> None:
     text = (cfg.vault_path / result.note_rel).read_text(encoding="utf-8")
     assert "aliases:" in text
     assert "цветы лучше лампочек" in text.split("---")[1]
+
+
+def test_validation_drops_links_that_do_not_exist(env: Env) -> None:
+    """Единственное, что стоит между владельцем и выдуманными ссылками."""
+    _cfg, _store, index, _git = env
+    index.rebuild()
+    raw = json.dumps(
+        {"title": "Про докер", "links": ["Docker", "Выдуманная заметка"], "new_concepts": []},
+        ensure_ascii=False,
+    )
+    result = validate_enrichment(raw, index, budget=5)
+    assert result.links == ("Docker",)
+
+
+def test_validation_moves_an_existing_name_from_concepts_to_links(env: Env) -> None:
+    """Имя, которое уже есть в vault, — это связь, а не новый концепт."""
+    _cfg, _store, index, _git = env
+    index.rebuild()
+    raw = '{"title": "т", "links": [], "new_concepts": ["докер", "PostgreSQL"]}'
+    result = validate_enrichment(raw, index, budget=5)
+    assert result.links == ("Docker",)
+    assert result.new_concepts == ("PostgreSQL",)
+
+
+def test_validation_refuses_concept_names_that_would_break_a_link(env: Env) -> None:
+    _cfg, _store, index, _git = env
+    index.rebuild()
+    bad = [
+        "",
+        "я",
+        "x" * 61,
+        "Имя[[со скобками",
+        "путь/внутри",
+        "обратный\\слеш",
+        "две\nстроки",
+        "..",
+        ".скрытый",
+    ]
+    raw = json.dumps({"title": "т", "links": [], "new_concepts": bad}, ensure_ascii=False)
+    assert validate_enrichment(raw, index, budget=5).new_concepts == ()
+
+
+def test_validation_keeps_names_that_only_look_dangerous(env: Env) -> None:
+    """Запрет не должен быть шире нужного: точка внутри имени законна."""
+    _cfg, _store, index, _git = env
+    index.rebuild()
+    good = ["Node.js", "C++", "PostgreSQL 16"]
+    raw = json.dumps({"title": "т", "links": [], "new_concepts": good}, ensure_ascii=False)
+    assert validate_enrichment(raw, index, budget=5).new_concepts == tuple(good)
+
+
+def test_validation_enforces_the_budget_links_first(env: Env) -> None:
+    _cfg, _store, index, _git = env
+    index.rebuild()
+    raw = json.dumps(
+        {"title": "т", "links": ["Docker"], "new_concepts": ["Redis", "Nginx", "Kafka"]},
+        ensure_ascii=False,
+    )
+    result = validate_enrichment(raw, index, budget=2)
+    assert result.links == ("Docker",)
+    # Существующая заметка занимает первое место в бюджете, концепту остаётся одно:
+    # связь с тем, что уже есть, ценнее обещания нового файла.
+    assert result.new_concepts == ("Redis",)
+
+
+def test_validation_truncates_links_when_they_exceed_the_budget(env: Env) -> None:
+    """Связей должно быть БОЛЬШЕ бюджета, иначе обрезка не проверяется.
+
+    В тесте про порядок связь одна при бюджете два, и удаление обрезки его не валит.
+    Здесь три существующие заметки при бюджете два.
+    """
+    cfg, _store, index, _git = env
+    for name in ("Redis", "Nginx"):
+        (cfg.vault_path / "Inbox" / f"{name}.md").write_text(f"# {name}\n", encoding="utf-8")
+    index.rebuild()
+
+    raw = json.dumps(
+        {"title": "т", "links": ["Docker", "Redis", "Nginx"], "new_concepts": []},
+        ensure_ascii=False,
+    )
+    result = validate_enrichment(raw, index, budget=2)
+    assert len(result.links) == 2
+    assert result.links == ("Docker", "Redis")
+    assert result.new_concepts == ()
+
+
+def test_validation_rejects_a_bad_title(env: Env) -> None:
+    _cfg, _store, index, _git = env
+    index.rebuild()
+    for title in ["", "   ", "ab", "x" * 81]:
+        raw = json.dumps({"title": title, "links": [], "new_concepts": []}, ensure_ascii=False)
+        assert validate_enrichment(raw, index, budget=5).title is None
+
+
+def test_validation_collapses_a_multiline_title(env: Env) -> None:
+    _cfg, _store, index, _git = env
+    index.rebuild()
+    raw = json.dumps(
+        {"title": "первая\nвторая   строка", "links": [], "new_concepts": []},
+        ensure_ascii=False,
+    )
+    assert validate_enrichment(raw, index, budget=5).title == "первая вторая строка"
+
+
+def test_validation_on_absent_or_broken_input_returns_nothing(env: Env) -> None:
+    _cfg, _store, index, _git = env
+    index.rebuild()
+    for raw in [None, "", "не json", "[]", "{}"]:
+        assert validate_enrichment(raw, index, budget=5) == Enrichment(None, (), ())
+
+
+def test_validation_drops_duplicates(env: Env) -> None:
+    _cfg, _store, index, _git = env
+    index.rebuild()
+    raw = json.dumps(
+        {"title": "т", "links": ["Docker", "докер"], "new_concepts": ["Redis", "Redis"]},
+        ensure_ascii=False,
+    )
+    result = validate_enrichment(raw, index, budget=5)
+    # "Docker" и "докер" — одна и та же заметка: алиас не должен давать второе ребро.
+    assert result.links == ("Docker",)
+    assert result.new_concepts == ("Redis",)

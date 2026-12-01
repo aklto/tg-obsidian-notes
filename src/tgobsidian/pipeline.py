@@ -47,6 +47,7 @@ NOTED, счётчик попыток растёт.
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import re
 import shutil
@@ -59,6 +60,7 @@ from urllib.parse import quote
 from .asr import Asr, AsrError
 from .audio import AudioError, convert_to_wav16k, probe_duration
 from .config import Config
+from .enrich import Enrichment
 from .index import VaultIndex
 from .notes import (
     NoteContent,
@@ -111,6 +113,18 @@ ASR_MAX_ATTEMPTS = 5
 # места на целевой карте, то есть он срабатывает, только когда она действительно
 # кончилась, и никогда в нормальной работе.
 MIN_FREE_BYTES = 200 * 1024 * 1024
+
+
+# Имя концепта становится и текстом вики-ссылки, и именем файла, поэтому запрещены
+# символы, которые сломали бы одно из двух: скобки ссылки и разделители путей.
+# Ведущая точка запрещена отдельно: имя ".." дало бы файл "...md", а ".что-то" —
+# скрытый файл, которого не видно ни в Obsidian, ни в выводе ls.
+# Минимум два символа — осознанный выбор, а не описка: односимвольные имена вроде "C"
+# или "R" формально законны как концепты, но от них больше шума, чем пользы, а
+# восстановить их легко, подняв границу до одного символа. Тесты на это опираются.
+_CONCEPT_NAME = re.compile(r"^(?!\.)[^\[\]/\\\r\n]{2,60}$")
+_TITLE_MIN = 3
+_TITLE_MAX = 80
 
 
 class _DiskFullError(Exception):
@@ -628,3 +642,66 @@ class Pipeline:
         if updated is None:
             raise LookupError(f"сообщение ({msg.chat_id}, {msg.message_id}) пропало из Store")
         return updated
+
+
+def validate_enrichment(raw: str | None, index: VaultIndex, budget: int) -> Enrichment:
+    """Проверяет ответ модели по реальному индексу.
+
+    Модель только предлагает; форму графа задают правила. ``links`` обязаны
+    существовать — выдуманное отбрасывается, иначе в заметках оказались бы ссылки в
+    никуда. ``new_concepts`` существовать не обязаны, в этом их смысл, но имя
+    проверяется: оно станет и текстом ссылки, и именем файла.
+    """
+    if not raw:
+        return Enrichment(None, (), ())
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError):
+        return Enrichment(None, (), ())
+    if not isinstance(data, dict):
+        return Enrichment(None, (), ())
+
+    links: list[str] = []
+    known, _unknown = index.validate_links(_texts(data.get("links")))
+    for name in known:
+        if name not in links:
+            links.append(name)
+
+    # Имя, совпавшее с существующей заметкой или её алиасом, — это связь, а не новый
+    # концепт: иначе бот создал бы второй файл про то же самое.
+    concepts: list[str] = []
+    existing, fresh = index.validate_links(_texts(data.get("new_concepts")))
+    for name in existing:
+        if name not in links:
+            links.append(name)
+    for name in fresh:
+        if _CONCEPT_NAME.fullmatch(name) and name not in concepts:
+            concepts.append(name)
+
+    # Бюджет общий на связи и концепты: без него через двести заметок всё связано со
+    # всем и граф превращается в кашу. Существующие заметки идут первыми — связь с
+    # тем, что уже есть, ценнее обещания нового файла.
+    room = max(budget, 0)
+    links = links[:room]
+    concepts = concepts[: max(room - len(links), 0)]
+
+    return Enrichment(
+        title=_title_or_none(data.get("title")),
+        links=tuple(links),
+        new_concepts=tuple(concepts),
+    )
+
+
+def _texts(value: object) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    return [item for item in value if isinstance(item, str)]
+
+
+def _title_or_none(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    collapsed = " ".join(value.split())
+    if not _TITLE_MIN <= len(collapsed) <= _TITLE_MAX:
+        return None
+    return collapsed

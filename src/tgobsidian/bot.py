@@ -22,7 +22,7 @@ import contextlib
 import logging
 import re
 import tempfile
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from pathlib import Path
 
 from aiogram import Bot, Dispatcher, F
@@ -303,6 +303,34 @@ def build_dispatcher(cfg: Config, pipeline: Pipeline) -> Dispatcher:
     return dp
 
 
+async def drain_pass(
+    results: Sequence[Result],
+    notify: Callable[[Result], Awaitable[None]] | None = None,
+) -> None:
+    """Итоги одного прохода восстановления: в журнал и владельцу.
+
+    Общая и для прохода при старте, и для периодического: поводы одноразовые, и
+    проход, который разберёт их молча, лишает владельца единственного шанса
+    узнать об итоге. Committed и failed выходят из ``pending()``, а
+    ``needs_alert`` поднимается ровно один раз на сообщение.
+    """
+    done = sum(r.state is State.COMMITTED for r in results)
+    if done:
+        log.info("восстановлено незавершённых сообщений: %d", done)
+    if notify is None:
+        return
+    for result in results:
+        # Доигранное сообщение обязано получить ответ: обработчик на него уже
+        # ответил «повторю сам», и без этого владелец никогда не узнал бы, чем
+        # кончилось.
+        if not (result.needs_alert or result.state is State.COMMITTED):
+            continue
+        try:
+            await notify(result)
+        except Exception:
+            log.exception("не удалось сообщить владельцу об итоге сообщения")
+
+
 async def resume_loop(
     resume: Callable[[], list[Result]],
     interval_s: float,
@@ -320,22 +348,7 @@ async def resume_loop(
         except Exception:
             log.exception("периодическое восстановление не удалось, продолжаю")
             continue
-        done = sum(r.state is State.COMMITTED for r in results)
-        if done:
-            log.info("восстановлено незавершённых сообщений: %d", done)
-        if notify is None:
-            continue
-        for result in results:
-            # Доигранное сообщение обязано получить ответ: обработчик на него уже
-            # ответил «повторю сам», и без этого владелец никогда не узнал бы, чем
-            # кончилось. Оба повода одноразовые: committed и failed выходят из
-            # pending(), а needs_alert поднимается ровно один раз.
-            if not (result.needs_alert or result.state is State.COMMITTED):
-                continue
-            try:
-                await notify(result)
-            except Exception:
-                log.exception("не удалось сообщить владельцу об итоге сообщения")
+        await drain_pass(results, notify)
 
 
 async def run(cfg: Config, pipeline: Pipeline) -> None:
@@ -354,6 +367,16 @@ async def run(cfg: Config, pipeline: Pipeline) -> None:
             except Exception:
                 log.exception("не удалось собрать ссылку obsidian://, отвечаю без неё")
         await bot.send_message(result.chat_id, reply_text(result, uri, secrets))
+
+    # Проход при старте — здесь, а не до создания бота: его итоги надо доставить, а
+    # поводы одноразовые. Первый проход после падения — ровно тот, где отказ наиболее
+    # вероятен, и промолчать в нём значило бы промолчать навсегда.
+    try:
+        startup = pipeline.resume_all()
+    except Exception:
+        log.exception("восстановление при старте не удалось, продолжаю")
+    else:
+        await drain_pass(startup, notify)
 
     resumer = asyncio.create_task(resume_loop(pipeline.resume_all, RESUME_INTERVAL_S, notify))
     try:

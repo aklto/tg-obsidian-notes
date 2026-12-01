@@ -1,4 +1,8 @@
-"""Точка входа: сначала доигрываем незавершённое, затем polling."""
+"""Точка входа: конфигурация, зависимости, запуск.
+
+Доигрывание незавершённого живёт в ``bot.run``, а не здесь: его итоги надо
+доставить владельцу, а для этого нужен уже созданный бот.
+"""
 
 from __future__ import annotations
 
@@ -12,7 +16,7 @@ from .bot import run
 from .config import load_config
 from .index import VaultIndex
 from .pipeline import Pipeline
-from .store import State, Store
+from .store import Store
 from .vaultgit import VaultGit
 
 
@@ -62,10 +66,6 @@ def main() -> None:
     else:
         log.warning("OPENAI_API_KEY не задан: голосовые будут сохраняться без расшифровки")
     pipeline = Pipeline(cfg, store, index, git, asr=asr)
-
-    recovered = sum(r.state is State.COMMITTED for r in pipeline.resume_all())
-    if recovered:
-        log.info("восстановлено незавершённых сообщений: %d", recovered)
 
     try:
         asyncio.run(run(cfg, pipeline))

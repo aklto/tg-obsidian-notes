@@ -18,6 +18,7 @@ from tgobsidian.bot import (
     TRUNCATED_REPLY,
     UNSUPPORTED_REPLY,
     build_dispatcher,
+    drain_pass,
     is_allowed,
     reply_text,
     resume_loop,
@@ -698,3 +699,60 @@ async def test_resume_loop_reports_a_recovered_message_to_its_chat() -> None:
         await task
     # О доигранном сообщении говорим, о том, что ещё в работе, — молчим.
     assert all(call.args[0] is done for call in notify.await_args_list)
+
+
+async def test_drain_pass_delivers_a_one_shot_alert() -> None:
+    """Поводы одноразовые, поэтому проход обязан их отдать, а не сосчитать.
+
+    ``needs_alert`` поднимается ровно один раз на сообщение, а FAILED необратим:
+    проход, который разберёт итоги молча, лишает владельца единственного шанса
+    узнать, что сообщение не доиграется никогда.
+    """
+    alert = Result(note_rel=None, state=State.FAILED, chat_id=1, message_id=7, needs_alert=True)
+    quiet = Result(note_rel="Inbox/b.md", state=State.NOTED, chat_id=1, message_id=8)
+    notify = AsyncMock()
+
+    await drain_pass([alert, quiet], notify)
+
+    assert [call.args[0] for call in notify.await_args_list] == [alert]
+
+
+async def test_drain_pass_survives_a_failing_notification() -> None:
+    done = Result(note_rel="Inbox/a.md", state=State.COMMITTED, chat_id=1, message_id=7)
+    await drain_pass([done], AsyncMock(side_effect=RuntimeError("telegram упал")))
+
+
+async def test_startup_pass_goes_through_the_same_delivery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Первый проход после падения — тот, где отказ наиболее вероятен.
+
+    Его итоги раньше суммировались и выбрасывались: оповещение, потерянное
+    здесь, не повторялось никогда.
+    """
+    alert = Result(note_rel=None, state=State.FAILED, chat_id=1, message_id=7, needs_alert=True)
+    drained: list[list[Result]] = []
+
+    async def fake_drain(results: Any, _notify: Any = None) -> None:
+        drained.append(list(results))
+
+    monkeypatch.setattr(bot, "drain_pass", fake_drain)
+    tg = MagicMock()
+    tg.session.close = AsyncMock()
+    monkeypatch.setattr(bot, "Bot", MagicMock(return_value=tg))
+    dispatcher = SimpleNamespace(start_polling=AsyncMock())
+    monkeypatch.setattr(bot, "build_dispatcher", MagicMock(return_value=dispatcher))
+    monkeypatch.setattr(bot, "resume_loop", AsyncMock())
+
+    cfg = Config(
+        tg_token="t",
+        allowed_chat_ids=frozenset({1}),
+        vault_path=Path("/tmp/vault"),
+        db_path=Path("/tmp/state.db"),
+    )
+    pipeline = MagicMock()
+    pipeline.resume_all.return_value = [alert]
+
+    await bot.run(cfg, pipeline)
+
+    assert drained and drained[0] == [alert]

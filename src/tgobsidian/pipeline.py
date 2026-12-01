@@ -640,6 +640,11 @@ class Pipeline:
             title = enriched.title or plain_title
             mentions = self._index.find_mentions(transcript, limit=self._cfg.max_links_per_note)
             deterministic, _unknown = self._index.validate_links(mentions)
+            # Концепты попадают в ссылки сознательно, хотя рядом стоит правило
+            # «ссылки на несуществующие заметки отбрасываются». Противоречия нет:
+            # отбрасывается то, что модель ВЫДУМАЛА как существующее, а концепт
+            # заявлен новым и пишется нерезолвнутой ссылкой нарочно — Obsidian такие
+            # держит и показывает полым узлом, а файл появится на втором упоминании.
             merged: list[str] = []
             for name in (*enriched.links, *deterministic, *enriched.new_concepts):
                 if name not in merged:

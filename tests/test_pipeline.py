@@ -1538,7 +1538,10 @@ def test_enrichment_failure_still_produces_a_note(
     text = (cfg.vault_path / str(result.note_rel)).read_text(encoding="utf-8")
     assert "# цветы лучше лампочек" in text
     record = next(r for r in caplog.records if "обогащение" in r.getMessage())
-    assert record.exc_info is not None, "без трассировки ошибка в нашем коде не видна"
+    # Проверяется содержимое, а не «не None»: при exc_info=False logging кладёт в
+    # запись именно False, и `is not None` проходит при ВЫКЛЮЧЕННОЙ трассировке.
+    assert record.exc_info, "без трассировки ошибка в нашем коде не видна"
+    assert isinstance(record.exc_info[1], EnrichError), record.exc_info
 
 
 def test_enrichment_is_never_retried(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:

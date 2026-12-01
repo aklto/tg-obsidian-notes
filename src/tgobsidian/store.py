@@ -34,7 +34,7 @@ CREATE TABLE IF NOT EXISTS messages (
   received_at  TEXT    NOT NULL,
   audio_path   TEXT,
   transcript   TEXT,
-  enrichment   TEXT,    -- JSON ответа LLM, как получен (фаза 3)
+  enrichment   TEXT,    -- ответ LLM после проверки формы, не сырой (фаза 3)
   asr_engine   TEXT,    -- движок распознавания, отдельно от enrichment
   note_path    TEXT,
   note_hash    TEXT,

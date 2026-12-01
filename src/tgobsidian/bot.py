@@ -118,6 +118,12 @@ def _compose(result: Result, uri: str | None, secrets: Iterable[str]) -> str:
             "развожу. Заметка не потеряна и уедет сразу после того, как ты "
             f"разберёшься с расхождением. Подробности: {_safe_error(result.error, secrets)}"
         )
+    if result.disk_full:
+        return (
+            "Места на диске нет, писать заметку некуда: "
+            f"{_safe_error(result.error, secrets)}\n"
+            "Заметка не создана. Освободи место и отправь сообщение ещё раз."
+        )
     if result.asr_deferred:
         return (
             "Аудио сохранено, расшифровка отложена: повторю сам. "

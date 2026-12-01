@@ -650,3 +650,19 @@ def test_reply_on_exhausted_transcription_says_it_failed() -> None:
 def test_reply_without_asr_failure_does_not_mention_transcription() -> None:
     text = reply_text(Result(note_rel="Inbox/v.md", state=State.COMMITTED), None)
     assert "расшифров" not in text.lower()
+
+
+def test_reply_on_full_disk_is_distinct_and_says_nothing_was_created() -> None:
+    text = reply_text(
+        Result(
+            note_rel=None,
+            state=State.FAILED,
+            error="свободно 1 МБ при минимуме 200 МБ: заметка не записана",
+            disk_full=True,
+        ),
+        None,
+    )
+    lowered = text.lower()
+    assert "места" in lowered
+    assert "не создана" in lowered
+    assert "200" in text

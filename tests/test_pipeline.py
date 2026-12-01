@@ -1,4 +1,5 @@
 import logging
+import shutil
 import subprocess
 from collections.abc import Iterator
 from pathlib import Path
@@ -9,7 +10,13 @@ from tgobsidian.asr import AsrError, Transcript
 from tgobsidian.audio import AudioError
 from tgobsidian.config import Config
 from tgobsidian.index import VaultIndex
-from tgobsidian.pipeline import ASR_MAX_ATTEMPTS, FAILURE_ALERT_AFTER, Pipeline, Result
+from tgobsidian.pipeline import (
+    ASR_MAX_ATTEMPTS,
+    FAILURE_ALERT_AFTER,
+    MIN_FREE_BYTES,
+    Pipeline,
+    Result,
+)
 from tgobsidian.store import State, Store
 from tgobsidian.vaultgit import GitError, InvariantViolation, PushFailed, VaultGit
 
@@ -357,6 +364,47 @@ def test_noted_with_missing_file_fails_instead_of_claiming_commit(env: Env) -> N
     result = Pipeline(cfg, store, index, git).drive(1, 100)
     assert result.state is State.FAILED
     assert result.error is not None
+
+
+def test_full_disk_fails_loudly_before_anything_is_written(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg, store, index, git = env
+    pipe = Pipeline(cfg, store, index, git)
+    pipe.submit_text(1, 100, "текст про докер")
+
+    def almost_full(_path: object) -> shutil._ntuple_diskusage:
+        return shutil._ntuple_diskusage(total=10**9, used=10**9, free=1024)
+
+    monkeypatch.setattr("tgobsidian.pipeline.shutil.disk_usage", almost_full)
+    result = pipe.drive(1, 100)
+
+    assert result.state is State.FAILED
+    assert result.disk_full is True
+    assert result.error is not None
+    assert _new_notes(cfg) == []
+    log = subprocess.run(
+        ["git", "log", "--format=%s"],
+        cwd=cfg.vault_path,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    assert "Add note" not in log
+
+
+def test_free_space_just_above_the_threshold_still_writes(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg, store, index, git = env
+    pipe = Pipeline(cfg, store, index, git)
+    pipe.submit_text(1, 100, "текст")
+
+    def enough(_path: object) -> shutil._ntuple_diskusage:
+        return shutil._ntuple_diskusage(total=10**9, used=0, free=MIN_FREE_BYTES)
+
+    monkeypatch.setattr("tgobsidian.pipeline.shutil.disk_usage", enough)
+    assert pipe.drive(1, 100).state is State.COMMITTED
 
 
 def test_drive_unknown_message_does_not_touch_store(env: Env) -> None:

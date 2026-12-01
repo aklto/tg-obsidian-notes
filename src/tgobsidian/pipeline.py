@@ -100,6 +100,14 @@ FAILURE_ALERT_AFTER = 10
 # записью и честный ответ, а не тишину.
 ASR_MAX_ATTEMPTS = 5
 
+# Минимум свободного места, при котором запись заметки вообще начинается (раздел 9
+# спецификации). Сама заметка — единицы килобайт, но на той же карте лежат объекты
+# git, WAL базы, journald и промежуточный wav на десятки мегабайт, поэтому порог
+# берётся с запасом на одно голосовое целиком. 200 МБ — это полпроцента свободного
+# места на целевой карте, то есть он срабатывает, только когда она действительно
+# кончилась, и никогда в нормальной работе.
+MIN_FREE_BYTES = 200 * 1024 * 1024
+
 
 @dataclass(frozen=True)
 class Result:
@@ -112,6 +120,9 @@ class Result:
     # Распознавание не удалось, но попытки не исчерпаны: заметки ещё нет и ответ
     # обязан говорить «отложена», а не «не удалась».
     asr_deferred: bool = False
+    # Места на диске не хватило: отдельный флаг, потому что ответ здесь особый, а
+    # причина — внешняя и до вмешательства владельца не изменится.
+    disk_full: bool = False
     chat_id: int = 0
     message_id: int = 0
     attempts: int = 0
@@ -275,6 +286,9 @@ class Pipeline:
         if msg.state in (State.RECEIVED, State.TRANSCRIBED, State.ENRICHED):
             if not msg.transcript and not msg.audio_path:
                 return self._fail(msg, "нет транскрипта")
+            shortage = self._space_shortage()
+            if shortage is not None:
+                return self._fail(msg, shortage, disk_full=True)
             try:
                 msg, links = self._write(msg)
             except OSError as exc:
@@ -377,7 +391,7 @@ class Pipeline:
         )
         return self._reload(msg)
 
-    def _fail(self, msg: Message, reason: str) -> Result:
+    def _fail(self, msg: Message, reason: str, *, disk_full: bool = False) -> Result:
         """Терминальное состояние: FAILED не входит в ``pending()``.
 
         Поэтому оно обязано быть громким — в журнале ошибкой, владельцу отдельным
@@ -392,6 +406,7 @@ class Pipeline:
             note_rel=msg.note_path,
             state=State.FAILED,
             error=reason,
+            disk_full=disk_full,
             chat_id=msg.chat_id,
             message_id=msg.message_id,
             attempts=msg.attempts,
@@ -423,6 +438,23 @@ class Pipeline:
             attempts=attempts,
             needs_alert=attempts == FAILURE_ALERT_AFTER,
         )
+
+    def _space_shortage(self) -> str | None:
+        """Текст ошибки, если писать некуда, иначе None.
+
+        Без этой проверки полная карта всплывает тем, что упадёт первым: где-то
+        OSError при записи, где-то сбой git уже после создания файла.
+        """
+        try:
+            free = shutil.disk_usage(self._cfg.vault_path).free
+        except OSError as exc:
+            return f"не удалось проверить свободное место: {exc}"
+        if free < MIN_FREE_BYTES:
+            return (
+                f"свободно {free // 1024 // 1024} МБ при минимуме "
+                f"{MIN_FREE_BYTES // 1024 // 1024} МБ: заметка не записана"
+            )
+        return None
 
     def _links_in(self, note_rel: str | None) -> tuple[str, ...]:
         if note_rel is None:

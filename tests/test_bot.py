@@ -630,13 +630,17 @@ async def test_audio_file_keeps_its_extension_for_the_pipeline() -> None:
     assert pipe.submit_voice.call_args.args[2].suffix == ".mp3"
 
 
-def test_reply_on_asr_failure_says_audio_saved_and_transcription_deferred() -> None:
+def test_reply_on_asr_failure_says_the_recording_is_kept_but_not_in_the_note() -> None:
     text = reply_text(
         Result(note_rel="Inbox/v.md", state=State.COMMITTED, asr_failed=True), None
     )
+    lowered = text.lower()
     assert "Inbox/v.md" in text
-    assert "аудио" in text.lower()
-    assert "расшифров" in text.lower()
+    assert "запись сохранена" in lowered
+    assert "расшифров" in lowered
+    # Вложения в заметке нет, обещать его нельзя.
+    assert "в заметке" in lowered
+    assert "аудио сохранено в заметке" not in lowered
 
 
 def test_reply_on_deferred_transcription_says_saved_and_deferred_not_failed() -> None:

@@ -277,6 +277,9 @@ class Pipeline:
                 state=msg.state,
                 error="пуши остановлены до разбора нарушения инварианта",
                 halted=True,
+                chat_id=msg.chat_id,
+                message_id=msg.message_id,
+                attempts=msg.attempts,
             )
 
         if msg.state is State.RECEIVED and msg.audio_path and msg.transcript is None:

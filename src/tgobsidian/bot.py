@@ -133,7 +133,11 @@ def _compose(result: Result, uri: str | None, secrets: Iterable[str]) -> str:
     if result.state is State.COMMITTED:
         lines = [f"Заметка сохранена: {result.note_rel}"]
         if result.asr_failed:
-            lines.append("Расшифровка не удалась: аудио сохранено в заметке.")
+            # Запись лежит вне vault и в заметку не вложена: обещать «аудио в
+            # заметке» значило бы соврать про то, что владелец увидит на маке.
+            lines.append(
+                "Расшифровка не удалась. Запись сохранена на Pi, в заметке указано её имя."
+            )
         if result.links:
             lines.append("Связи: " + ", ".join(f"[[{x}]]" for x in result.links))
         if uri:

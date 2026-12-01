@@ -1,60 +1,61 @@
-# Развёртывание на Raspberry Pi
+# Deploying to a Raspberry Pi
 
-Бот живёт на Pi под systemd и пушит заметки в приватный репозиторий заметок.
-Инструкция написана под Debian 13 (trixie) с Python 3.13 и ffmpeg 7.1; обе
-зависимости есть в системе из коробки.
+The bot lives on the Pi under systemd and pushes notes to a private notes repository.
+These instructions target Debian 13 (trixie) with Python 3.13 and ffmpeg 7.1; both
+dependencies ship with the system out of the box.
 
-В командах ниже `$PI` — хост Pi (например, его имя в Tailscale), `$APP` —
-каталог приложения на Pi (`~/tg-obsidian`). Подставь свои значения; настоящих
-адресов и путей в этом файле нет сознательно, потому что репозиторий публичный.
+In the commands below, `$PI` is the Pi's host (for example, its Tailscale name) and
+`$APP` is the application directory on the Pi (`~/tg-obsidian`). Substitute your own
+values; this file deliberately contains no real addresses or paths, because the
+repository is public.
 
-## 0. Внешние пределы, от которых зависят настройки
+## 0. External limits the settings depend on
 
-Сверено по документации вендоров 01.12.2026. Если что-то из этого изменится,
-менять придётся именно те константы, которые названы рядом.
+Checked against vendor documentation on 2026-12-01. If any of this changes, the
+constants named next to it are the ones to change.
 
-| Факт | Источник | Что на него опирается |
+| Fact | Source | What relies on it |
 | --- | --- | --- |
-| модель `gpt-transcribe` существует, $0.0045 за минуту звука | страница модели у OpenAI | `Config.asr_model`; получасовая запись стоит около 14 центов |
-| `gpt-transcribe` — рекомендованная модель, в списке отключаемых её нет | руководство OpenAI по speech-to-text | выбор модели |
-| `whisper-1`, `gpt-4o-transcribe` и родственные отключаются 26.02.2027 | то же руководство | причина не брать их даже как запасные |
-| `/v1/audio/transcriptions` принимает файл до 25 МБ | то же руководство | `_CHUNK_S`: фрагмент 600 с в FLAC — это 9–11 МБ |
-| FLAC входит в список принимаемых форматов | справочник API, параметр `file` | `_CHUNK_CODEC` |
-| бот в Telegram скачивает файлы до 20 МБ | `getFile` в Bot API | потолок длины записи |
-| предела длительности у запроса в документации нет | обе страницы OpenAI | нарезка нужна из-за размера, не из-за длины |
+| the `gpt-transcribe` model exists, $0.0045 per minute of audio | OpenAI model page | `Config.asr_model`; a half-hour recording costs about 14 cents |
+| `gpt-transcribe` is the recommended model and is not on the deprecation list | OpenAI speech-to-text guide | model choice |
+| `whisper-1`, `gpt-4o-transcribe` and related models are retired on 2027-02-26 | same guide | why not to use them even as fallbacks |
+| `/v1/audio/transcriptions` accepts a file of up to 25 MB | same guide | `_CHUNK_S`: a 600 s chunk in FLAC is 9-11 MB |
+| FLAC is on the list of accepted formats | API reference, `file` parameter | `_CHUNK_CODEC` |
+| a Telegram bot can download files of up to 20 MB | `getFile` in the Bot API | the cap on recording length |
+| the documentation sets no duration limit on a request | both OpenAI pages | chunking is needed because of size, not length |
 
-Потолок в коде — 30 минут (`MAX_VOICE_DURATION_S`), и он с запасом проходит под
-оба внешних предела: полчаса голосового в Opus — это около 3,5 МБ при пределе
-скачивания 20 МБ, а в OpenAI уходит по одному фрагменту, а не вся запись целиком.
-Более длинную запись бот отклоняет сразу и говорит об этом, вместо того чтобы
-упереться в чужой лимит посередине обработки.
+The cap in the code is 30 minutes (`MAX_VOICE_DURATION_S`), and it stays comfortably
+under both external limits: half an hour of Opus voice is about 3.5 MB against the
+20 MB download limit, and OpenAI receives one chunk at a time, not the whole
+recording. The bot rejects a longer recording immediately and says so, rather than
+running into someone else's limit halfway through processing.
 
-## 1. Клон репозитория заметок на Pi
+## 1. Clone the notes repository on the Pi
 
 ```bash
 ssh $PI 'test -d ~/vault || git clone <vault-repo-url> ~/vault'
-ssh $PI 'cd ~/vault && git rev-parse --abbrev-ref HEAD && git status --short && for d in Inbox Concepts; do git check-ignore -v "$d" || echo "$d не игнорируется"; done'
+ssh $PI 'cd ~/vault && git rev-parse --abbrev-ref HEAD && git status --short && for d in Inbox Concepts; do git check-ignore -v "$d" || echo "$d is not ignored"; done'
 ```
 
-Доступ к GitHub на Pi уже настроен отдельным ключом в `~/.ssh/config`
-(`ssh -T git@github.com` отвечает приветствием). Новых учётных данных не нужно.
+GitHub access on the Pi is already set up with a dedicated key in `~/.ssh/config`
+(`ssh -T git@github.com` answers with a greeting). No new credentials are needed.
 
-Две вещи в выводе важны. Клон обязан стоять на `main`: на любой другой ветке бот
-отказывается синхронизироваться и говорит об этом — без этой проверки коммит
-уходил бы в чужую ветку, `git push` отвечал бы «Everything up-to-date» с нулевым
-кодом, и владелец получал бы «заметка сохранена» на заметки, которых в origin нет.
-Повод поправимый: вернёшь `main` — бот догонит сам, перезапуск не нужен. И `Inbox`
-не должен попадать ни под один `.gitignore` или `core.excludesFile`: игнорируемый
-путь ломает `git add` на каждом проходе, а очередь при сбое git останавливается на
-самом старом сообщении, так что встанет вся.
+Two things in the output matter. The clone must be on `main`: on any other branch the
+bot refuses to sync and says so. Without this check the commit would land on the
+wrong branch, `git push` would answer "Everything up-to-date" with a zero exit code,
+and the owner would get "note saved" for notes that are not in origin. This is easy
+to fix: put `main` back and the bot catches up on its own, no restart needed. And
+`Inbox` must not fall under any `.gitignore` or `core.excludesFile`: an ignored path
+breaks `git add` on every pass, and when git fails the queue stops at the oldest
+message, so the whole queue stalls.
 
-То же относится к `Concepts` — каталогу заметок-концептов, появившемуся в фазе 3.
-Заметка и созданный для неё концепт уезжают одним `git add`, поэтому игнорируемый
-`Concepts` останавливает синхронизацию **всех** заметок, а не только концептов:
-ответы станут «сохранено локально, синк отложен», и отдельное уведомление придёт
-только минут через десять. Ничего не теряется, но выглядит как полная поломка.
+The same applies to `Concepts`, the directory of concept notes introduced in phase 3.
+A note and the concept created for it go out in a single `git add`, so an ignored
+`Concepts` stops the sync of **all** notes, not just the concepts: replies turn into
+"saved locally, sync deferred", and a separate notification arrives only about ten
+minutes later. Nothing is lost, but it looks like a complete breakdown.
 
-## 2. Код и зависимости
+## 2. Code and dependencies
 
 ```bash
 rsync -av --exclude '.venv' --exclude '__pycache__' --exclude '.pytest_cache' \
@@ -66,142 +67,144 @@ rsync -av --exclude '.venv' --exclude '__pycache__' --exclude '.pytest_cache' \
 ssh $PI "cd $APP && python3 -m venv .venv && .venv/bin/pip install -q --upgrade pip && .venv/bin/pip install -q -r requirements-dev.txt && .venv/bin/python --version"
 ```
 
-## 3. Прогнать тесты на Pi
+## 3. Run the tests on the Pi
 
-Обязательный шаг, а не формальность: разработка идёт на другой версии Python,
-и несовместимость должна всплыть здесь, а не в проде.
+A required step, not a formality: development happens on a different Python version,
+and an incompatibility should surface here, not in production.
 
 ```bash
 ssh $PI "cd $APP && .venv/bin/pytest -q && .venv/bin/mypy src"
 ```
 
-## 4. Переменные окружения
+## 4. Environment variables
 
-Скопируй `.env.example` в `.env` и заполни. Токен берётся у `@BotFather`,
-numeric chat id — у любого бота вроде `@userinfobot`.
+Copy `.env.example` to `.env` and fill it in. Get the token from `@BotFather` and
+the numeric chat id from any bot such as `@userinfobot`.
 
 ```bash
 ssh $PI "cd $APP && test -f .env || cp .env.example .env && chmod 600 .env && ls -l .env"
 ```
 
-Что важно в значениях:
+What matters in the values:
 
-- `ALLOWED_CHAT_IDS` — единственный контроль доступа. Сообщения из других чатов
-  игнорируются молча;
-- `VAULT_PATH` — путь к клону из шага 1;
-- `AUDIO_DIR` — **обязан быть вне vault**. Аудио в репозиторий заметок не
-  коммитится, а внутри vault его втянул бы автокоммит obsidian-git на маке;
-- `VAULT_NAME` — заполнять, только если папка vault на маке называется иначе,
-  чем клон на Pi. От него зависят ссылки `obsidian://` в ответах бота. Имя vault
-  для Obsidian — это имя папки, поэтому при пробеле в нём значение обязано быть
-  в кавычках (`VAULT_NAME="Obsidian Vault"`): без них строка ломает `source .env`,
-  а до процесса доезжает только часть до пробела. Проверить, что получил сервис:
+- `ALLOWED_CHAT_IDS` is the only access control. Messages from other chats are
+  ignored silently;
+- `VAULT_PATH` is the path to the clone from step 1;
+- `AUDIO_DIR` **must be outside the vault**. Audio is not committed to the notes
+  repository, and inside the vault obsidian-git's auto-commit on the Mac would pull
+  it in;
+- `VAULT_NAME` should be filled in only if the vault folder on the Mac is named
+  differently from the clone on the Pi. The `obsidian://` links in the bot's replies
+  depend on it. For Obsidian, the vault name is the folder name, so if it contains a
+  space the value must be quoted (`VAULT_NAME="Obsidian Vault"`): without quotes the
+  line breaks `source .env`, and only the part before the space reaches the process.
+  To check what the service actually received:
   `tr '\0' '\n' < /proc/$(systemctl --user show tg-obsidian -p MainPID --value)/environ | grep VAULT_NAME`;
-- `OPENAI_API_KEY` — без него голосовые сохраняются, но без расшифровки;
-- `LLM_MODEL` и `LLM_TIMEOUT_S` — заголовок и связи от модели. Оба необязательны:
-  по умолчанию `gpt-6-luna` и 15 секунд. Без `OPENAI_API_KEY` обогащение выключено
-  целиком, и заметки создаются как в фазе 2 — с заголовком из первой фразы и связями
-  по дословному совпадению;
-- `DB_PATH` — на первом запуске файла по этому пути быть не должно. Миграций у
-  схемы нет сознательно (спека, раздел 13): база создаётся один раз и с тех пор
-  только пополняется. Если от отладки остался старый файл, удали его, иначе
-  чтение упадёт на отсутствующей колонке.
+- `OPENAI_API_KEY`: without it, voice messages are saved but without a transcript;
+- `LLM_MODEL` and `LLM_TIMEOUT_S` control the title and links produced by the model.
+  Both are optional: the defaults are `gpt-6-luna` and 15 seconds. Without
+  `OPENAI_API_KEY`, enrichment is switched off entirely, and notes are created as in
+  phase 2, with a title from the first sentence and links based on verbatim matches;
+- `DB_PATH`: on the first run there must be no file at this path. The schema has no
+  migrations, deliberately (spec, section 13): the database is created once and only
+  grows from then on. If an old file is left over from debugging, delete it, or
+  reads will fail on a missing column.
 
-Отдельно проверь, что `ffmpeg` и `ffprobe` видны сервису: без `ffprobe` бот
-отклоняет каждое голосовое, а без `ffmpeg` каждое превращается в заметку без
-расшифровки. Оба отказа громкие, но формулировки у них общие и в причину не
-тычут, так что это стоит исключить заранее.
+Separately, check that `ffmpeg` and `ffprobe` are visible to the service: without
+`ffprobe` the bot rejects every voice message, and without `ffmpeg` every one turns
+into a note without a transcript. Both failures are loud, but they share a generic
+wording that does not point at the cause, so it is worth ruling this out up front.
 
 ## 5. systemd
 
-Юнит генерируется из шаблона, потому что в публичный репозиторий не должны
-попадать имя пользователя и домашние пути.
+The unit is generated from a template, because the username and home paths must not
+end up in the public repository.
 
 ```bash
-ssh $PI "cd $APP && sed -e \"s|__USER__|\$(whoami)|g\" -e \"s|__APP_DIR__|\$HOME/tg-obsidian|g\" -e \"s|__TZ__|<твоя зона, например Europe/Berlin>|g\" deploy/tg-obsidian.service.template > deploy/tg-obsidian.service && cat deploy/tg-obsidian.service"
+ssh $PI "cd $APP && sed -e \"s|__USER__|\$(whoami)|g\" -e \"s|__APP_DIR__|\$HOME/tg-obsidian|g\" -e \"s|__TZ__|<your timezone, for example Europe/Berlin>|g\" deploy/tg-obsidian.service.template > deploy/tg-obsidian.service && cat deploy/tg-obsidian.service"
 ```
 
 ```bash
 ssh $PI "sudo cp $APP/deploy/tg-obsidian.service /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable --now tg-obsidian && sleep 3 && systemctl is-active tg-obsidian"
 ```
 
-`__TZ__` — зона владельца, а не зона Pi. Имя файла заметки и поле `created`
-берутся из локального времени процесса, так что Pi в чужой зоне выдала бы заметке
-чужую дату; при разнице в полсуток — ещё и чужой день, и порядок в `Inbox`
-перестал бы соответствовать тому, когда ты говорил. Проверить, что подставилось:
-`systemctl show tg-obsidian -p Environment`.
+`__TZ__` is the owner's time zone, not the Pi's. The note's file name and its
+`created` field come from the process's local time, so a Pi in a different zone would
+stamp a note with the wrong date; with a half-day offset, the wrong day as well, and
+the order in `Inbox` would no longer match when you actually spoke. To check what was
+substituted: `systemctl show tg-obsidian -p Environment`.
 
-### Без root
+### Without root
 
-Если `sudo` недоступен, а для пользователя включён linger
-(`loginctl show-user <имя> -p Linger` отвечает `yes`), сервис ставится в
-пользовательский менеджер и всё равно поднимается при загрузке:
+If `sudo` is unavailable and linger is enabled for the user
+(`loginctl show-user <user> -p Linger` answers `yes`), the service is installed into
+the user manager and still comes up at boot:
 
 ```bash
-ssh $PI "cd $APP && sed -e \"s|__APP_DIR__|\$HOME/tg-obsidian|g\" -e \"s|__TZ__|<твоя зона>|g\" deploy/tg-obsidian.user.service.template > deploy/tg-obsidian.user.service && mkdir -p ~/.config/systemd/user && install -m 644 deploy/tg-obsidian.user.service ~/.config/systemd/user/tg-obsidian.service && systemctl --user daemon-reload && systemctl --user enable --now tg-obsidian && sleep 5 && systemctl --user is-active tg-obsidian"
+ssh $PI "cd $APP && sed -e \"s|__APP_DIR__|\$HOME/tg-obsidian|g\" -e \"s|__TZ__|<your timezone>|g\" deploy/tg-obsidian.user.service.template > deploy/tg-obsidian.user.service && mkdir -p ~/.config/systemd/user && install -m 644 deploy/tg-obsidian.user.service ~/.config/systemd/user/tg-obsidian.service && systemctl --user daemon-reload && systemctl --user enable --now tg-obsidian && sleep 5 && systemctl --user is-active tg-obsidian"
 ```
 
-Логи тогда читаются как `journalctl --user-unit tg-obsidian -f`, а команды
-управления требуют `--user`.
+Logs are then read with `journalctl --user-unit tg-obsidian -f`, and the management
+commands need `--user`.
 
-Отличие от системного варианта одно и существенное: `MemoryMax` в
-пользовательском юните не работает без делегирования cgroup, проверяется через
-`systemctl --user show tg-obsidian -p MemoryMax` (`infinity` значит «не
-ограничен»). Риск при этом меньше, чем когда предел проектировался: длинное
-голосовое обрабатывается по одному фрагменту, а промежуточные файлы лежат на
-диске, не в tmpfs. Но предела нет, и это причина однажды перейти на системный юнит.
+There is one difference from the system variant, and it matters: `MemoryMax` does not
+work in a user unit without cgroup delegation. Check it with
+`systemctl --user show tg-obsidian -p MemoryMax` (`infinity` means "unlimited"). The
+risk is smaller than when the limit was designed: a long voice message is processed
+one chunk at a time, and intermediate files live on disk, not in tmpfs. But there is
+no limit, and that is a reason to move to the system unit someday.
 
-**Переход с пользовательского на системный.** Два экземпляра одновременно
-запускать нельзя: оба вызывают `getUpdates`, Telegram отдаёт обновления то
-одному, то другому, и половина сообщений уходит не туда. Сначала остановить
-пользовательский, только потом ставить системный:
+**Moving from the user unit to the system unit.** Never run two instances at the same
+time: both call `getUpdates`, Telegram hands updates to one and then the other, and
+half the messages go to the wrong place. Stop the user unit first, and only then
+install the system one:
 
 ```bash
 ssh $PI -t 'systemctl --user disable --now tg-obsidian && rm -f ~/.config/systemd/user/tg-obsidian.service && systemctl --user daemon-reload && systemctl --user is-active tg-obsidian'
 ```
 
-Три настройки в шаблоне стоят не по умолчанию, и все намеренно:
+Three settings in the template are non-default, and all are deliberate:
 
-- `TMPDIR` указывает на диск, а не на `/tmp`. На Debian 13 `/tmp` — это tmpfs,
-  то есть оперативная память, и промежуточный звук длинного голосового способен
-  её выесть на восьмигигабайтном Pi, где память уже делят другие процессы;
-- `StartLimitIntervalSec=300` и `StartLimitBurst=20` расширяют окно лимита
-  перезапусков. По умолчанию systemd после пяти падений за десять секунд
-  останавливает юнит и больше его не трогает — бот оказался бы молча мёртв,
-  что хуже заметного цикла падений в логе.
+- `TMPDIR` points at disk, not at `/tmp`. On Debian 13 `/tmp` is a tmpfs, that is,
+  RAM, and the intermediate audio of a long voice message can eat it up on an
+  8 GB Pi where memory is already shared with other processes;
+- `StartLimitIntervalSec=300` and `StartLimitBurst=20` widen the restart-limit
+  window. By default, after five crashes in ten seconds systemd stops the unit and
+  never touches it again, so the bot would be silently dead, which is worse than a
+  visible crash loop in the log.
 
-## 6. Сторона мака
+## 6. The Mac side
 
-Заметку мало запушить — её надо подтянуть на машину, где ты её читаешь. Именно
-здесь умерла предыдущая версия системы: она коммитила каждые пять минут и не
-тянула никогда.
+It is not enough to push a note: it has to be pulled onto the machine where you read
+it. This is exactly where the previous version of the system died: it committed every
+five minutes and never pulled.
 
-Автопул obsidian-git для этого недостаточен, и не из-за настройки. Плагин тянет
-только пока Obsidian открыт, и только с теми настройками, которые прочитал при
-загрузке: правка настроек на запущенном приложении не действует до перезапуска.
-Петля рвётся молча — бот пушит, в GitHub всё есть, на машине ничего не появляется,
-и ни одна сторона об этом не сообщает.
+obsidian-git's auto-pull is not sufficient for this, and not because of its
+configuration. The plugin pulls only while Obsidian is open, and only with the
+settings it read at startup: editing the settings in a running app has no effect
+until restart. The loop breaks silently: the bot pushes, everything is on GitHub,
+nothing appears on the machine, and neither side reports it.
 
-Поэтому подтягиванием занимается отдельный агент launchd, не зависящий от
-Obsidian. Файлы, появившиеся в каталоге vault, Obsidian подхватывает сам своим
-файловым наблюдателем.
+So the pulling is done by a separate launchd agent that does not depend on Obsidian.
+Files that appear in the vault directory are picked up by Obsidian itself, through
+its file watcher.
 
-**Vault не должен лежать в `~/Documents`, `~/Desktop` или `~/Downloads`.** Защита
-приватности macOS закрывает процессам, запущенным через launchd, доступ к этим
-каталогам, и выглядит это обманчиво: `cd` проходит, `ls` показывает `.git`, а `git`
-получает `fatal: Unable to read current working directory: Operation not permitted`.
-Выдать доступ можно только через Full Disk Access в системных настройках, вручную и
-с правами администратора, поэтому проще держать vault в стороне — например в
-`~/Vaults/<имя>`. Obsidian при этом работает в любом каталоге: у приложения доступ
-к `Documents` запрашивается при первом обращении, и именно поэтому его плагин тянет
-там, где агент не может. Скрипт проверяет это явно и пишет в лог причину, а не
-общую ошибку git.
+**The vault must not live in `~/Documents`, `~/Desktop` or `~/Downloads`.** macOS
+privacy protection denies processes started through launchd access to those
+directories, and it looks deceptive: `cd` succeeds, `ls` shows `.git`, and `git`
+fails with `fatal: Unable to read current working directory: Operation not permitted`.
+Access can be granted only through Full Disk Access in System Settings, by hand and
+with administrator rights, so it is simpler to keep the vault elsewhere, for example
+in `~/Vaults/<name>`. Obsidian itself works in any directory: the app is asked for
+access to `Documents` on first use, and that is exactly why its plugin pulls where
+the agent cannot. The script checks this explicitly and logs the actual cause rather
+than a generic git error.
 
-Если vault приходится переносить, Obsidian помнит путь в
-`~/Library/Application Support/obsidian/obsidian.json`. Правка этого файла при
-**закрытом** приложении избавляет от переоткрытия vault руками; при запущенном
-Obsidian файл будет перезаписан. После переноса надо поправить и `VAULT_NAME` на Pi,
-если изменилось имя папки, и путь в `ProgramArguments` агента.
+If you have to move the vault, Obsidian remembers its path in
+`~/Library/Application Support/obsidian/obsidian.json`. Editing that file while the
+app is **closed** saves you from reopening the vault by hand; if Obsidian is running,
+the file will be overwritten. After a move you also need to fix `VAULT_NAME` on the
+Pi, if the folder name changed, and the path in the agent's `ProgramArguments`.
 
 ```bash
 mkdir -p ~/.local/bin ~/Library/LaunchAgents ~/Library/Logs
@@ -209,91 +212,95 @@ install -m 755 deploy/mac/vault-pull ~/.local/bin/vault-pull
 ```
 
 ```bash
-sed -e "s|__LABEL__|local.vault-pull|g" -e "s|__SCRIPT__|$HOME/.local/bin/vault-pull|g" -e "s|__VAULT__|<путь к vault>|g" -e "s|__LOG__|$HOME/Library/Logs/vault-pull.log|g" deploy/mac/vault-pull.plist.template > ~/Library/LaunchAgents/local.vault-pull.plist && plutil -lint ~/Library/LaunchAgents/local.vault-pull.plist
+sed -e "s|__LABEL__|local.vault-pull|g" -e "s|__SCRIPT__|$HOME/.local/bin/vault-pull|g" -e "s|__VAULT__|<path to the vault>|g" -e "s|__LOG__|$HOME/Library/Logs/vault-pull.log|g" deploy/mac/vault-pull.plist.template > ~/Library/LaunchAgents/local.vault-pull.plist && plutil -lint ~/Library/LaunchAgents/local.vault-pull.plist
 ```
 
 ```bash
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.vault-pull.plist && launchctl print gui/$(id -u)/local.vault-pull | grep -E 'runs =|last exit code'
 ```
 
-Что делает скрипт и чего не делает. Он только подтягивает: коммитить и пушить
-правки, сделанные на машине, остаётся задачей obsidian-git. Расхождение
-определяется по происхождению коммитов, а не по коду возврата: когда локальных
-коммитов нет, это быстрая перемотка; когда есть — слияние, которое проходит без
-конфликта, потому что заметки бота и правки человека лежат в разных файлах. Если
-слияние всё же не прошло, скрипт делает `merge --abort` и пишет об этом в лог,
-вместо того чтобы разруливать конфликт сам.
+What the script does and does not do. It only pulls: committing and pushing the edits
+made on the machine remains obsidian-git's job. Divergence is determined from commit
+ancestry, not from an exit code: when there are no local commits, it is a
+fast-forward; when there are, it is a merge, which goes through without conflict
+because the bot's notes and the human's edits live in different files. If a merge
+nevertheless fails, the script runs `merge --abort` and logs it, instead of resolving
+the conflict itself.
 
-Замок одного экземпляра сделан на `mkdir`, а не на `flock`: `flock` входит в
-util-linux и на macOS отсутствует, так что попытка им воспользоваться дала бы
-молчаливый выход на каждом проходе. Каталог замка, оставшийся от убитого
-процесса, снимается по возрасту.
+The single-instance lock is built on `mkdir`, not `flock`: `flock` is part of
+util-linux and does not exist on macOS, so trying to use it would produce a silent
+exit on every pass. A lock directory left behind by a killed process is cleared by
+age.
 
-Лог пишется только когда что-то произошло: тишина в `~/Library/Logs/vault-pull.log`
-означает, что всё в порядке. Сбой `fetch` при этом молчанием не считается — первая
-неудача попадает в лог сразу, дальше не чаще раза в полчаса, пока причина не
-исчезнет. Это важнее, чем кажется: в первой версии скрипта отказ глотался через
-`|| exit 0`, и агент двадцать минут не делал ничего, не сообщая об этом.
+The log is written only when something has happened: silence in
+`~/Library/Logs/vault-pull.log` means everything is fine. A `fetch` failure does not
+count as silence, though: the first failure goes to the log immediately, and after
+that no more than once every half hour until the cause goes away. This matters more
+than it seems: in the first version of the script a failure was swallowed with
+`|| exit 0`, and the agent did nothing for twenty minutes without saying so.
 
 ```bash
 tail -f ~/Library/Logs/vault-pull.log
 ```
 
-Снять агент, если понадобится:
+To remove the agent if you need to:
 
 ```bash
 launchctl bootout gui/$(id -u)/local.vault-pull && rm ~/Library/LaunchAgents/local.vault-pull.plist
 ```
 
-## 7. Проверка живьём
+## 7. Live check
 
 ```bash
 journalctl -u tg-obsidian -f
 ```
 
-По порядку:
+In order:
 
-1. **Текст.** Отправить боту сообщение, упоминающее существующую заметку.
-   Ожидается: ответ с путём, списком связей и ссылкой `obsidian://`; коммит
-   `Add note: Inbox/...` от автора `tg-obsidian-bot`; заметка на маке после пула.
-2. **Голосовое.** Ожидается: расшифровка в теле заметки, `asr: gpt-transcribe`
-   во frontmatter, `audio_file` с именем записи, запись в `AUDIO_DIR` — и **ни
-   одного** аудиофайла в vault.
-3. **Длинное голосовое** (больше десяти минут). Ожидается одна связная
-   расшифровка; если провайдер вернул пустой фрагмент, в тексте будет видимая
-   метка с номером фрагмента и временем, а не молчаливый пропуск.
-4. **Деградация без ключа.** Временно подменить `OPENAI_API_KEY` на неверный,
-   перезапустить, отправить голосовое. Ожидается: заметка с `asr_failed: true`,
-   запись сохранена, ответ честно говорит, что расшифровка не удалась. Вернуть ключ.
-5. **Живучесть.** `sudo systemctl kill -s SIGKILL tg-obsidian`, через несколько
-   секунд `systemctl is-active` снова `active`, и незавершённые сообщения
-   доигрываются сами.
-6. **Неподдержанный тип.** Отправить фотографию: ожидается явный ответ, что тип
-   не поддержан, и отсутствие заметки.
+1. **Text.** Send the bot a message that mentions an existing note. Expected: a
+   reply with the path, the list of links and an `obsidian://` link; a commit
+   `Add note: Inbox/...` by the author `tg-obsidian-bot`; the note on the Mac after
+   the pull.
+2. **Voice message.** Expected: the transcript in the note body, `asr: gpt-transcribe`
+   in the frontmatter, `audio_file` with the recording's name, the recording in
+   `AUDIO_DIR`, and **no** audio file in the vault.
+3. **Long voice message** (over ten minutes). Expected: one coherent transcript; if
+   the provider returned an empty chunk, the text will contain a visible marker with
+   the chunk number and time, not a silent gap.
+4. **Degradation without a key.** Temporarily replace `OPENAI_API_KEY` with an
+   invalid one, restart, and send a voice message. Expected: a note with
+   `asr_failed: true`, the recording saved, and a reply that honestly says the
+   transcription failed. Restore the key.
+5. **Resilience.** `sudo systemctl kill -s SIGKILL tg-obsidian`; a few seconds later
+   `systemctl is-active` is `active` again, and unfinished messages are replayed on
+   their own.
+6. **Unsupported type.** Send a photo: expected an explicit reply that the type is
+   not supported, and no note.
 
-## 8. За чем следить первые дни
+## 8. What to watch in the first days
 
-- `journalctl -u tg-obsidian | grep -iE 'warning|error'` — отказы теперь
-  логируются с id чата и сообщения; раньше они были не видны вообще;
-- размер клона на Pi и на маке: аудио в историю не идёт, так что расти должен
-  только текст;
-- если бот перестал отвечать на несколько минут — это ожидаемо во время
-  долгого распознавания или пуша: конвейер работает синхронно в потоке цикла
-  событий (спека, раздел 13). Telegram хранит недоставленные обновления сутки,
-  так что сообщения не теряются, ответ приходит позже;
-- при расхождении историй git бот останавливает пуши и честно об этом пишет.
-  Устранишь расхождение — он догонит сам в пределах минуты, перезапуск не нужен;
-- размер `AUDIO_DIR`. Записи не удаляются — так решено, но до 20 МБ на заметку
-  копятся на той же карте, свободное место на которой бот проверяет перед записью
-  с порогом 200 МБ. Пересечение этого порога переводит сообщения в отказ, так что
-  за ростом каталога нужно следить и однажды завести уборку по сроку;
-- первое длинное голосовое целиком. Получасовая запись — четыре запроса к
-  провайдеру; против зависшего endpoint бот может не отвечать минутами, а если
-  дедлайн срабатывает подряд, хорошая диктовка кончится заметкой без расшифровки.
-  Если такое увидишь — снижай потолок длины или убирай ретраи внутри фрагмента;
-- метку пропущенного фрагмента в первый раз, когда провайдер вернёт пустой
-  фрагмент на длинной записи. Логика проверена тестами, но против живого
-  провайдера не работала ни разу, а это единственное место, где тихая склейка
-  была бы незаметна;
-- повторяющийся traceback `не удалось обработать сообщение` раз в минуту. Это
-  единственная форма зависания, о которой бот не умеет доложить сам.
+- `journalctl -u tg-obsidian | grep -iE 'warning|error'`: failures are now logged
+  with the chat and message ids; before, they were not visible at all;
+- the size of the clone on the Pi and on the Mac: audio does not go into history, so
+  only text should grow;
+- if the bot stops responding for a few minutes, that is expected during a long
+  transcription or a push: the pipeline runs synchronously in the event-loop thread
+  (spec, section 13). Telegram keeps undelivered updates for a day, so messages are
+  not lost and the reply comes later;
+- when git histories diverge, the bot stops pushing and says so plainly. Once you fix
+  the divergence it catches up on its own within a minute, no restart needed;
+- the size of `AUDIO_DIR`. Recordings are not deleted, by decision, but up to 20 MB
+  per note accumulates on the same card whose free space the bot checks before
+  writing, with a threshold of 200 MB. Crossing that threshold turns messages into
+  rejections, so the directory's growth needs watching, and age-based cleanup should
+  be added someday;
+- the first long voice message end to end. A half-hour recording is four requests to
+  the provider; against a hung endpoint the bot may go unresponsive for minutes, and
+  if the deadline fires repeatedly, a good dictation will end as a note without a
+  transcript. If you see that, lower the length cap or remove the retries inside a
+  chunk;
+- the skipped-chunk marker, the first time the provider returns an empty chunk on a
+  long recording. The logic is covered by tests but has never run against a live
+  provider, and this is the one place where a silent splice would go unnoticed;
+- a repeating traceback `не удалось обработать сообщение` once a minute. This is the
+  only form of hang that the bot cannot report on its own.

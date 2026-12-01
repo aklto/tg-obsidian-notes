@@ -151,7 +151,7 @@ def test_non_positive_timeout_is_refused():
 
 @pytest.mark.parametrize("value", ["nan", "inf", "-inf"])
 def test_non_finite_timeout_is_refused(value: str):
-    """float("nan") <= 0 — это False, поэтому без isfinite nan прошёл бы проверку."""
+    """float("nan") <= 0 is False, so without isfinite nan would pass the check."""
     with pytest.raises(ConfigError, match="LLM_TIMEOUT_S"):
         load_config(BASE | {"LLM_TIMEOUT_S": value})
 

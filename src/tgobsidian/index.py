@@ -1,18 +1,18 @@
-"""Индекс заметок vault и детерминированный поиск упоминаний.
+"""Index of vault notes and deterministic mention search.
 
-Модуль читает только каждый файл `.md` в каталоге vault и сравнивает строки.
-Заголовок заметки берётся из имени файла, псевдонимы из строки `aliases: [...]`
-во frontmatter.
+The module only reads each `.md` file in the vault directory and compares strings.
+A note's title is taken from its file name, and its aliases from the `aliases: [...]`
+line in the frontmatter.
 
-Нетривиальные решения:
-- Сопоставление идёт по стеммированным n-граммам токенов, не по подстрокам:
-  заметка `Dock` не равна слову `docker`, зато `докере` находит `докер`:
-  заголовок и текст проходят одинаковую нормализацию и стеммер.
-- Более длинные заголовки имеют приоритет: n-граммы перебираются от длинных к
-  коротким, занятые позиции повторно не используются.
-- Проверка ссылок тоже идёт по стеммированному ключу, поэтому неизвестной считается
-  ссылка, которой не соответствует ни заметка, ни псевдоним. Так выдуманная или
-  устаревшая ссылка не попадёт в заметку.
+Non-obvious decisions:
+- Matching works on stemmed token n-grams, not on substrings: a note called `Dock`
+  does not match the word `docker`, yet `докере` does find `докер`, because titles
+  and text go through the same normalization and the same stemmer.
+- Longer titles take priority: n-grams are tried from longest to shortest, and
+  positions that are already taken are not reused.
+- Link validation also goes through the stemmed key, so a link is considered unknown
+  when neither a note nor an alias matches it. This keeps an invented or stale link
+  out of the note.
 """
 
 from __future__ import annotations
@@ -29,28 +29,28 @@ import snowballstemmer
 
 
 class _Stemmer(Protocol):
-    """Типизированная граница вокруг snowballstemmer, в котором нет py.typed."""
+    """A typed boundary around snowballstemmer, which ships no py.typed marker."""
 
-    def stemWord(self, word: str) -> str: ...  # noqa: N802 — имя из библиотеки
+    def stemWord(self, word: str) -> str: ...  # noqa: N802 — name comes from the library
 
 
 _RU = cast("_Stemmer", snowballstemmer.stemmer("russian"))
 _EN = cast("_Stemmer", snowballstemmer.stemmer("english"))
 
 _TOKEN = re.compile(r"[0-9a-zA-Zа-яёА-ЯЁ]+")
-# Obsidian пишет алиасы двумя способами: строкой `aliases: [a, b]` и блоком через дефисы.
+# Obsidian writes aliases in two ways: an `aliases: [a, b]` line and a dash-prefixed block.
 _ALIASES_INLINE = re.compile(r"^aliases:\s*\[(.*)\]\s*$", re.MULTILINE)
 _ALIASES_BLOCK = re.compile(r"^aliases:[ \t]*\r?$\n((?:[ \t]*-[ \t]*.+\r?$\n?)+)", re.MULTILINE)
 _BLOCK_ITEM = re.compile(r"^[ \t]*-[ \t]*(.+?)[ \t]*\r?$", re.MULTILINE)
-# Верхняя граница нужна только как защита от абсурдно длинного заголовка.
+# The upper bound only guards against an absurdly long title.
 _NGRAM_HARD_CAP = 16
 
 
 def normalize(text: str) -> str:
-    # NFC обязателен и стоит первым: в NFD «й» — это «и» плюс комбинирующий знак,
-    # токенайзер [а-яё] знак теряет и рвёт слово на два. Без этого текст из
-    # источника, отдающего NFD, не совпадает с заметкой в NFC ни разу, и ни одна
-    # ссылка не находится. Касается не только концептов, но и всего сопоставления.
+    # NFC is mandatory and must come first: in NFD "й" is "и" plus a combining mark,
+    # and the [а-яё] tokenizer drops the mark and splits the word in two. Without
+    # this, text from a source that emits NFD never matches a note stored in NFC, and
+    # no link is ever found. This affects all matching, not just concepts.
     return unicodedata.normalize("NFC", text).replace("ё", "е").replace("Ё", "Е").lower()
 
 
@@ -64,11 +64,11 @@ def stem_tokens(text: str) -> list[str]:
 
 
 def _split_flow_sequence(body: str) -> list[str]:
-    """Делит содержимое `[...]` по запятым, не разрывая закавыченные элементы.
+    """Splits the contents of `[...]` on commas without breaking quoted items.
 
-    Наш же писатель квотит небезопасные значения, поэтому алиас «Smith, John»
-    приезжает в кавычках и содержит запятую. Наивное деление строки по запятым
-    разорвало бы такой элемент.
+    Our own writer quotes unsafe values, so the alias "Smith, John" arrives in
+    quotes and contains a comma. Naively splitting the string on commas would tear
+    such an item apart.
     """
     items: list[str] = []
     current: list[str] = []
@@ -98,12 +98,13 @@ def _split_flow_sequence(body: str) -> list[str]:
 
 
 def _unquote_scalar(item: str) -> str:
-    """Снимает кавычки и декодирует escape-последовательности YAML-скаляра.
+    """Strips quotes and decodes the escape sequences of a YAML scalar.
 
-    Известный пробел, оставленный сознательно: односимвольные `y` и `n` в YAML 1.1
-    — булевы значения, а notes._RESERVED_SCALARS их не перечисляет, поэтому такой
-    алиас или тег был бы записан без кавычек. Недостижимо до фазы 3, которая начнёт
-    писать теги от модели; лечится добавлением «y» и «n» в тот список.
+    A known gap, left in deliberately: the single characters `y` and `n` are
+    booleans in YAML 1.1, yet notes._RESERVED_SCALARS does not list them, so such an
+    alias or tag would be written without quotes. It is unreachable until phase 3,
+    which starts writing model-supplied tags; the fix is to add "y" and "n" to that
+    list.
     """
     value = item.strip()
     if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
@@ -142,21 +143,21 @@ class VaultIndex:
         self._max_ngram = 1
 
     def rebuild(self) -> None:
-        """Пересобирает индекс заново.
+        """Rebuilds the index from scratch.
 
-        Сначала в ключи попадают все заголовки, потом все алиасы: при совпадении
-        ключа заголовок настоящей заметки не должен проигрывать чужому алиасу
-        только из-за порядка файлов.
+        All titles go into the keys first, then all aliases: when two keys collide,
+        the title of a real note must not lose to another note's alias merely because
+        of file order.
         """
         entries: list[IndexEntry] = []
         for path in sorted(self._vault.rglob("*.md")):
             rel = path.relative_to(self._vault)
             if any(part in self._ignore for part in rel.parts[:-1]):
                 continue
-            # Точечные имена пропускаются: после SIGKILL от write_note может остаться
-            # временный файл, и без фильтра он станет записью индекса, уедет в
-            # шортлист модели и может быть записан в заметку как [[.tmp-abc123]] —
-            # битая ссылка в закоммиченной заметке навсегда.
+            # Dot-prefixed names are skipped: after a SIGKILL, write_note can leave a
+            # temporary file behind, and without this filter it would become an index
+            # entry, end up in the model's shortlist and could be written into a note
+            # as [[.tmp-abc123]] -- a broken link in a committed note, forever.
             if path.name.startswith("."):
                 continue
             entries.append(
@@ -180,10 +181,10 @@ class VaultIndex:
 
     @staticmethod
     def key_for(name: str) -> str:
-        """Ключ сопоставления имени: то же понятие тождества, что у индекса.
+        """Matching key for a name: the same notion of identity the index uses.
 
-        Нужен снаружи, чтобы дедупликация предложений модели шла по тому же
-        правилу, по которому ищутся упоминания, а не по точному совпадению строк.
+        It is needed from outside so that deduplication of the model's suggestions
+        follows the same rule as mention search, not exact string equality.
         """
         return _key(name)
 
@@ -191,10 +192,10 @@ class VaultIndex:
         return list(self._entries)
 
     def find_mentions(self, text: str, *, limit: int = 5) -> list[str]:
-        """Заголовки существующих заметок, упомянутых в тексте.
+        """Titles of existing notes that are mentioned in the text.
 
-        Более длинные совпадения имеют приоритет: поиск идёт от длинных n-грамм
-        к коротким, занятые позиции повторно не используются.
+        Longer matches take priority: the search goes from the longest n-grams to
+        the shortest, and positions that are already taken are not reused.
         """
         tokens = stem_tokens(text)
         used: set[int] = set()
@@ -227,10 +228,10 @@ class VaultIndex:
 
     @staticmethod
     def _read_aliases(path: Path) -> tuple[str, ...]:
-        """Читает алиасы из frontmatter в обеих формах, которые пишет Obsidian.
+        """Reads aliases from the frontmatter in both forms Obsidian writes.
 
-        Один нечитаемый или не-UTF-8 файл не должен обрушивать пересборку индекса,
-        поэтому исключения ловятся и дают пустой набор алиасов.
+        A single unreadable or non-UTF-8 file must not bring down an index rebuild,
+        so the exceptions are caught and yield an empty set of aliases.
         """
         try:
             text = path.read_text(encoding="utf-8")

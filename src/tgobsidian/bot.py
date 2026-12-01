@@ -1,18 +1,19 @@
-"""Слой Telegram: приём сообщений, ответы и whitelist.
+"""Telegram layer: receiving messages, replying, and the whitelist.
 
-Не знает про файлы, git и ASR — всё это за ``Pipeline``.
+It knows nothing about files, git or ASR; all of that sits behind ``Pipeline``.
 
-``Pipeline.drive`` вызывается синхронно, прямо в потоке цикла событий, и это
-сделано намеренно. Соединение sqlite в ``Store`` привязано к потоку, а у ``Pipeline``
-нет замка: вынос ``drive`` в ``asyncio.to_thread`` или пул потоков либо упал бы сразу,
-либо (при ``check_same_thread=False``) молча включил бы настоящую конкуренцию над
-``_halted`` и над чтением-изменением-записью ``attempts + 1``. Цена решения: медленный
-``git push`` блокирует приём сообщений секунд на девяносто. Это принято: Telegram
-хранит недоставленные обновления 24 часа, ничего не теряется. Не «оптимизировать».
+``Pipeline.drive`` is called synchronously, right in the event-loop thread, and this is
+deliberate. The sqlite connection in ``Store`` is bound to its thread, and ``Pipeline``
+has no lock: moving ``drive`` into ``asyncio.to_thread`` or a thread pool would either
+fail immediately or (with ``check_same_thread=False``) silently introduce real
+concurrency over ``_halted`` and over the read-modify-write of ``attempts + 1``. The
+price of this decision: a slow ``git push`` blocks message intake for up to ninety
+seconds. That is accepted: Telegram keeps undelivered updates for 24 hours, so nothing
+is lost. Do not "optimize" this.
 
-Незавершённое доигрывается не только на старте: ``resume_loop`` раз в
-``RESUME_INTERVAL_S`` секунд вызывает ``Pipeline.resume_all``, иначе заметка после
-мигнувшей сети лежала бы без коммита до перезапуска процесса.
+Unfinished work is replayed not only at startup: ``resume_loop`` calls
+``Pipeline.resume_all`` every ``RESUME_INTERVAL_S`` seconds, otherwise a note stuck
+behind a network blip would sit uncommitted until the process was restarted.
 """
 
 from __future__ import annotations
@@ -38,7 +39,7 @@ log = logging.getLogger(__name__)
 
 RESUME_INTERVAL_S = 60
 
-# Строку нужно менять вместе со списком обработчиков: она перечисляет, что бот принимает.
+# Change this string together with the list of handlers: it lists what the bot accepts.
 UNSUPPORTED_REPLY = (
     "Этот тип сообщения пока не поддержан: принимаю текст и голосовые. Заметка не создана."
 )
@@ -52,26 +53,28 @@ DOWNLOAD_FAILED_REPLY = (
     "Не удалось скачать файл из Telegram. Заметка не создана, отправь ещё раз."
 )
 
-# Лимит скачивания файла ботом в Bot API, по документации Telegram; значение не
-# проверялось на практике. Превышение всё равно даёт понятный ответ, а не traceback.
+# Limit on file downloads by a bot in the Bot API, per the Telegram documentation; the
+# value has not been verified in practice. Exceeding it still produces a clear reply
+# rather than a traceback.
 MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024
 
-# Размер сам по себе длину не ограничивает: 20 МБ моно на 8–16 кбит/с — это 3–6 часов,
-# а конвертация раздувает такую запись до 16 кГц PCM (32 КБ/с, то есть ~690 МБ за шесть
-# часов) во временном каталоге, который на Debian 13 лежит в tmpfs, то есть в памяти.
-# Полчаса — осознанный предел: это ~58 МБ промежуточного wav и три запроса к провайдеру,
-# что уже на границе допустимой блокировки потока цикла событий, а диктовка длиннее
-# получаса — это не голосовая заметка. Проверяется до скачивания.
+# File size alone does not bound duration: 20 MB of mono at 8-16 kbit/s is 3-6 hours, and
+# conversion inflates such a recording to 16 kHz PCM (32 KB/s, i.e. ~690 MB for six
+# hours) in a temporary directory that lives in tmpfs on Debian 13, that is, in memory.
+# Half an hour is a deliberate cap: it is ~58 MB of intermediate wav and three requests
+# to the provider, which is already at the edge of an acceptable event-loop block, and
+# dictation longer than half an hour is not a voice note. Checked before downloading.
 MAX_VOICE_DURATION_S = 30 * 60
 TOO_LONG_REPLY = (
     f"Запись длиннее {MAX_VOICE_DURATION_S // 60} минут я не обрабатываю: "
     "заметка не создана. Раздели её на части и отправь по частям."
 )
 
-# Два разных отказа требуют двух разных советов. До того, как submit_* вернул
-# управление, строки в базе нет: повтор безопасен и нужен. После — строка есть,
-# resume_all доиграет её из любого состояния, а повтор приедет с новым message_id,
-# промахнётся по ключу идемпотентности и создаст вторую заметку на ту же диктовку.
+# Two different failures call for two different pieces of advice. Until submit_* has
+# returned, there is no row in the database: resending is safe and necessary. After
+# that, the row exists and resume_all will replay it from any state, while a resend
+# would arrive with a new message_id, miss the idempotency key, and create a second
+# note for the same dictation.
 INTERNAL_ERROR_REPLY = "Внутренняя ошибка: сообщение не принято, отправь ещё раз"
 ACCEPTED_ERROR_REPLY = (
     "Сообщение принято и не потеряно, но обработка прервалась на внутренней ошибке. "
@@ -92,10 +95,10 @@ def _redact(text: str, secrets: Iterable[str]) -> str:
 
 
 def _safe_error(error: str | None, secrets: Iterable[str]) -> str:
-    """Текст ошибки git может содержать URL с учётными данными: прячем и обрезаем.
+    """A git error message may contain a URL with credentials: hide them and truncate.
 
-    Лучшее усилие, не гарантия: секреты вырезаются до обрезки, но закодированные
-    или нестандартные формы не ловятся.
+    Best effort, not a guarantee: secrets are cut out before truncation, but encoded
+    or non-standard forms are not caught.
     """
     text = _redact(error or "", secrets)
     text = _URL_CREDENTIALS.sub(r"\1[скрыто]@", text)
@@ -107,7 +110,7 @@ def is_allowed(cfg: Config, chat_id: int) -> bool:
 
 
 def reply_text(result: Result, uri: str | None, secrets: Iterable[str] = ()) -> str:
-    """Текст ответа; известные секреты вырезаются из всей строки, а не из части."""
+    """Reply text; known secrets are redacted from the whole string, not just a part."""
     return _redact(_compose(result, uri, secrets), secrets)
 
 
@@ -133,8 +136,9 @@ def _compose(result: Result, uri: str | None, secrets: Iterable[str]) -> str:
     if result.state is State.COMMITTED:
         lines = [f"Заметка сохранена: {result.note_rel}"]
         if result.asr_failed:
-            # Запись лежит вне vault и в заметку не вложена: обещать «аудио в
-            # заметке» значило бы соврать про то, что владелец увидит на маке.
+            # The recording lives outside the vault and is not embedded in the note:
+            # promising "audio in the note" would be a lie about what the owner will
+            # see on the Mac.
             lines.append(
                 "Расшифровка не удалась. Запись сохранена на Pi, в заметке указано её имя."
             )
@@ -155,8 +159,8 @@ def _compose(result: Result, uri: str | None, secrets: Iterable[str]) -> str:
         )
     if result.state is State.FAILED:
         return f"Не получилось: {_safe_error(result.error, secrets)}"
-    # RECEIVED, TRANSCRIBED и ENRICHED остаются в pending(): resume_all вернётся к ним
-    # через минуту, поэтому ответ не должен звучать как окончательный отказ.
+    # RECEIVED, TRANSCRIBED and ENRICHED stay in pending(): resume_all will come back to
+    # them in a minute, so the reply must not sound like a final refusal.
     return (
         f"Пока не записал заметку: {_safe_error(result.error, secrets)}\n"
         "Сообщение не потеряно, повторю сам. Не отправляй повторно: "
@@ -165,8 +169,8 @@ def _compose(result: Result, uri: str | None, secrets: Iterable[str]) -> str:
 
 
 async def _answer(message: TgMessage, text: str) -> None:
-    """Ответ, который не выносит исключение наружу: сбой отправки не должен
-    превращаться в повторную обработку уже принятого сообщения."""
+    """Reply without letting an exception escape: a send failure must not turn into
+    reprocessing of a message that has already been accepted."""
     try:
         await message.answer(text)
     except Exception:
@@ -174,9 +178,9 @@ async def _answer(message: TgMessage, text: str) -> None:
 
 
 def stuck_reply(result: Result, secrets: Iterable[str] = ()) -> str:
-    """Отдельное сообщение владельцу о сообщении, которое не доигрывается.
+    """A separate message to the owner about a message that cannot be replayed to the end.
 
-    Уходит один раз: решение, когда предупреждать, принимает конвейер.
+    Sent once: the pipeline decides when to warn.
     """
     if result.state is State.FAILED:
         head = f"Сообщение {result.message_id} обработать не удалось, повторов больше не будет."
@@ -206,8 +210,8 @@ def build_dispatcher(cfg: Config, pipeline: Pipeline) -> Dispatcher:
         if text.startswith("/"):
             await _answer(message, COMMAND_REPLY)
             return
-        # Флаг отделяет «строки в базе нет» от «строка есть»: только во втором
-        # случае просить повтор нельзя.
+        # The flag separates "no row in the database" from "row exists": only in the
+        # latter case is asking for a resend not allowed.
         accepted = False
         try:
             origin = message.forward_origin
@@ -220,13 +224,14 @@ def build_dispatcher(cfg: Config, pipeline: Pipeline) -> Dispatcher:
             accepted = True
             result = pipeline.drive(message.chat.id, message.message_id)
         except Exception:
-            # aiogram подтверждает обновление и после исключения: без ответа
-            # потерянное сообщение осталось бы незамеченным.
+            # aiogram acknowledges the update even after an exception: without a reply
+            # the lost message would go unnoticed.
             log.exception("ошибка при обработке сообщения")
             await _answer(message, ACCEPTED_ERROR_REPLY if accepted else INTERNAL_ERROR_REPLY)
             return
-        # Всё ниже выполняется после коммита: сбой здесь не повод просить повторить
-        # сообщение, повтор получил бы другой message_id и создал бы дубль.
+        # Everything below runs after the commit: a failure here is no reason to ask for
+        # a resend, since the resend would get a different message_id and create a
+        # duplicate.
         uri: str | None = None
         if result.note_rel:
             try:
@@ -270,9 +275,10 @@ def build_dispatcher(cfg: Config, pipeline: Pipeline) -> Dispatcher:
                 if remote is None:
                     await message.answer(DOWNLOAD_FAILED_REPLY)
                     return
-                # Оборванная загрузка выглядит как короткое целое аудио: контейнер
-                # сообщает усечённую длину, и слой подготовки аудио её не поймает.
-                # Заявленная Telegram длительность — единственный источник правды.
+                # An interrupted download looks like short but intact audio: the
+                # container reports the truncated length, and the audio preparation layer
+                # will not catch it. The duration declared by Telegram is the only source
+                # of truth.
                 declared = media.duration
                 try:
                     if declared and not pipeline.duration_matches(local, float(declared)):
@@ -312,12 +318,12 @@ async def drain_pass(
     results: Sequence[Result],
     notify: Callable[[Result], Awaitable[None]] | None = None,
 ) -> None:
-    """Итоги одного прохода восстановления: в журнал и владельцу.
+    """Outcome of one recovery pass: to the log and to the owner.
 
-    Общая и для прохода при старте, и для периодического: поводы одноразовые, и
-    проход, который разберёт их молча, лишает владельца единственного шанса
-    узнать об итоге. Committed и failed выходят из ``pending()``, а
-    ``needs_alert`` поднимается ровно один раз на сообщение.
+    Shared by the startup pass and the periodic one: the triggers are one-shot, and a
+    pass that works through them silently deprives the owner of their only chance to
+    learn the outcome. Committed and failed leave ``pending()``, and ``needs_alert``
+    is raised exactly once per message.
     """
     done = sum(r.state is State.COMMITTED for r in results)
     if done:
@@ -325,9 +331,9 @@ async def drain_pass(
     if notify is None:
         return
     for result in results:
-        # Доигранное сообщение обязано получить ответ: обработчик на него уже
-        # ответил «повторю сам», и без этого владелец никогда не узнал бы, чем
-        # кончилось.
+        # A replayed message must get a reply: the handler has already answered it with
+        # "I will retry myself", and without this the owner would never learn how it
+        # ended.
         if not (result.needs_alert or result.state is State.COMMITTED):
             continue
         try:
@@ -341,10 +347,10 @@ async def resume_loop(
     interval_s: float,
     notify: Callable[[Result], Awaitable[None]] | None = None,
 ) -> None:
-    """Периодически доигрывает незавершённое. Исключение не выходит из цикла.
+    """Periodically replays unfinished work. An exception never escapes the loop.
 
-    Проход молчит, пока всё в порядке: владельцу уходит только то, что конвейер
-    пометил ``needs_alert``, а он поднимает флаг один раз на сообщение.
+    A pass stays silent while all is well: the owner receives only what the pipeline
+    marked ``needs_alert``, and it raises that flag once per message.
     """
     while True:
         await asyncio.sleep(interval_s)
@@ -373,9 +379,10 @@ async def run(cfg: Config, pipeline: Pipeline) -> None:
                 log.exception("не удалось собрать ссылку obsidian://, отвечаю без неё")
         await bot.send_message(result.chat_id, reply_text(result, uri, secrets))
 
-    # Проход при старте — здесь, а не до создания бота: его итоги надо доставить, а
-    # поводы одноразовые. Первый проход после падения — ровно тот, где отказ наиболее
-    # вероятен, и промолчать в нём значило бы промолчать навсегда.
+    # The startup pass lives here, not before the bot is created: its outcomes have to be
+    # delivered, and the triggers are one-shot. The first pass after a crash is exactly
+    # where a failure is most likely, and staying silent in it would mean staying silent
+    # forever.
     try:
         startup = pipeline.resume_all()
     except Exception:

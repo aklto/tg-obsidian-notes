@@ -121,7 +121,7 @@ def test_render_note_marks_asr_failure_and_names_the_recording_without_embedding
     )
     assert "asr_failed: true" in text
     assert "audio_file: voice_1_1.ogg" in text
-    # Вложения нет: файла на маке не существует, Obsidian показал бы битую ссылку.
+    # No attachment: the file does not exist on the Mac, and Obsidian would show a broken link.
     assert "![[" not in text
     assert "voice_1_1.ogg" in text.split("---", 2)[2]
 
@@ -219,8 +219,8 @@ def test_render_note_quotes_unsafe_frontmatter_values(value: str, quoted: str):
     text = _note(forwarded_from=value)
     head = text.split("\n---\n")[0]
     assert f"forwarded_from: {quoted}" in head
-    # Значение обязано остаться на одной строке: перевод строки внутри него
-    # разорвал бы frontmatter и сделал бы остаток текста новым свойством.
+    # The value must stay on a single line: a newline inside it would break the frontmatter
+    # and turn the rest of the text into a new property.
     assert len(head.splitlines()) == 8
     assert not any(ch in head for ch in "\u0085\u2028\u2029")
 
@@ -275,7 +275,7 @@ def test_render_note_keeps_ordinary_values_unquoted():
 
 
 def test_body_identical_to_title_is_not_repeated() -> None:
-    """У короткого сообщения заголовок равен тексту, и писать его дважды незачем."""
+    """For a short message the title equals the text, so there is no point writing it twice."""
     text = render_note(
         NoteContent(
             title="цветы лучше лампочек",
@@ -338,7 +338,7 @@ def _head_of(title: str) -> str:
 
 
 def test_title_goes_into_frontmatter_as_well_as_the_heading() -> None:
-    """Obsidian показывает в графе имя файла; заголовок он берёт из свойств."""
+    """Obsidian shows the file name in the graph; it takes the title from the properties."""
     text = render_note(
         NoteContent(
             title="Сосиски на завтра",
@@ -367,7 +367,7 @@ def test_title_in_frontmatter_stays_on_one_line() -> None:
 
 
 def test_title_in_frontmatter_matches_the_heading_character_for_character() -> None:
-    """Плагин ищет заметку по свойству, поэтому расхождение с заголовком — дефект."""
+    """The plugin looks a note up by property, so a mismatch with the title is a defect."""
     for title in ("Сосиски на завтра", "12:30", "две\nстроки", "  пробелы  "):
         text = render_note(
             NoteContent(

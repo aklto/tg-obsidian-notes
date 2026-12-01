@@ -224,7 +224,7 @@ def test_custom_model_is_used_and_reported(tmp_path: Path):
 
 
 class CountingTranscriptions(FakeTranscriptions):
-    """Запоминает, сколько файлов лежало в каталоге кусков на момент запроса."""
+    """Records how many files were in the chunk directory at the moment of the request."""
 
     def __init__(self, outcomes: list[object]):
         super().__init__(outcomes)
@@ -313,7 +313,7 @@ def test_chunk_files_do_not_outlive_their_request(tmp_path: Path):
     client.transcriptions = Watching([Resp("a"), Resp("b"), Resp("c")])
     client.audio = FakeAudio(client.transcriptions)
     OpenAiAsr("key", client=client, chunk_s=10).transcribe(wav)
-    # Каждый запрос видит только свой кусок: предыдущие уже удалены.
+    # Each request sees only its own chunk: the previous ones are already deleted.
     assert [len(names) for names in leftovers] == [1, 1, 1]
     assert wav.exists()
 

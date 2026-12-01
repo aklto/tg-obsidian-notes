@@ -210,7 +210,7 @@ def test_obsidian_uri_uses_the_configured_vault_name(env: Env) -> None:
     named = replace(cfg, vault_name="Заметки")
     uri = Pipeline(named, store, index, git).obsidian_uri("Inbox/a.md")
     assert f"vault={quote('Заметки', safe='')}" in uri
-    # Имя каталога клона на Pi в ссылку не попадает.
+    # The name of the clone directory on the Pi does not end up in the link.
     assert f"vault={cfg.vault_path.name}" not in uri
 
 
@@ -224,7 +224,7 @@ def test_note_filename_follows_the_stored_offset_not_the_local_one(env: Env) -> 
     )
     result = pipe.drive(1, 100)
     assert result.note_rel is not None
-    # Имя собрано из сохранённого времени, а не пересчитано в зону процесса.
+    # The name is built from the stored time, not recomputed in the process's timezone.
     assert Path(result.note_rel).name.startswith("2020-01-01 1200")
 
 
@@ -511,7 +511,7 @@ def test_resume_all_clears_halt_once_divergence_is_resolved(
     pipe.submit_text(1, 100, "первая")
     assert pipe.drive(1, 100).halted is True
 
-    # Расхождение всё ещё есть: проход снова останавливается, ничего не теряется.
+    # The mismatch is still there: the pass stops again, and nothing is lost.
     assert pipe.resume_all()[0].halted is True
 
     monkeypatch.undo()
@@ -559,7 +559,7 @@ def test_resume_stops_the_pass_on_the_first_git_failure(
     results = pipe.resume_all()
     assert calls == 1
     assert len(results) == 1
-    # Остальные два сообщения даже не тронуты: за ними не ходили в сеть.
+    # The other two messages were not even touched: no network calls were made for them.
     assert [m.state for m in store.pending()] == [State.NOTED, State.RECEIVED, State.RECEIVED]
 
     monkeypatch.undo()
@@ -681,7 +681,7 @@ class StubAsr:
 
 
 class SeqAsr:
-    """Движок с заданной последовательностью исходов: последний повторяется."""
+    """An engine with a fixed sequence of outcomes: the last one repeats."""
 
     def __init__(self, outcomes: list[Transcript | Exception]) -> None:
         self.outcomes = outcomes
@@ -805,7 +805,7 @@ def test_asr_failure_leaves_the_message_received_and_is_retried(
     assert _new_notes(cfg) == []
     assert pipe.drive(1, 200).asr_deferred is True
     assert asr.calls == 2
-    # Сообщение остаётся в очереди, значит проход восстановления вернётся к нему.
+    # The message stays in the queue, so the recovery pass will come back to it.
     assert [m.state for m in store.pending()] == [State.RECEIVED]
 
 
@@ -924,7 +924,7 @@ def test_recording_lives_outside_the_vault_and_git_never_sees_it(
     saved = list(cfg.audio_path.iterdir())
     assert [p.name for p in saved] == ["voice_1_200.ogg"]
     assert not cfg.audio_path.resolve().is_relative_to(cfg.vault_path.resolve())
-    # Ни закоммичено, ни даже видно git как неотслеживаемое.
+    # Neither committed nor even visible to git as untracked.
     status = subprocess.run(
         ["git", "status", "--porcelain"],
         cwd=cfg.vault_path,
@@ -999,7 +999,7 @@ def test_submit_voice_keeps_a_known_audio_extension_and_normalises_unknown(
     pipe.submit_voice(1, 1, src)
     pipe.submit_voice(1, 2, odd)
     names = sorted(p.name for p in cfg.audio_path.iterdir())
-    # Незнакомое расширение становится нейтральным, а не выдаёт себя за .ogg.
+    # An unfamiliar extension becomes neutral instead of posing as .ogg.
     assert names == ["voice_1_1.mp3", "voice_1_2.bin"]
 
 
@@ -1035,7 +1035,7 @@ def test_duration_tolerance_is_flat_not_proportional(env: Env, tmp_path: Path) -
     pipe = Pipeline(cfg, store, index, git)
     ogg = _tone(tmp_path / "v.ogg", seconds=100, codec="libopus")
     assert pipe.duration_matches(ogg, 101.5)
-    # Пропорциональный допуск (2% = 2.05 с) отверг бы, плоские 3 с принимают.
+    # A proportional tolerance (2% = 2.05 s) would reject this; the flat 3 s accepts it.
     assert pipe.duration_matches(ogg, 102.5)
     assert not pipe.duration_matches(ogg, 110.0)
 
@@ -1043,7 +1043,7 @@ def test_duration_tolerance_is_flat_not_proportional(env: Env, tmp_path: Path) -
 def test_long_recording_loses_no_more_than_the_flat_tolerance(
     env: Env, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Главный случай: 600 с заявлено, 589 с на диске — 11 секунд речи пропало."""
+    """The main case: 600 s claimed, 589 s on disk, so 11 seconds of speech went missing."""
     cfg, store, index, git = env
     pipe = Pipeline(cfg, store, index, git)
     probe = tmp_path / "v.ogg"
@@ -1074,10 +1074,10 @@ def test_duration_matches_propagates_audio_error_for_garbage(env: Env, tmp_path:
 def test_unreadable_vault_is_retried_not_declared_full(
     env: Env, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Сбой самой проверки места — поправимое условие, а не «карта кончилась».
+    """A failure of the space check itself is a recoverable condition, not "the disk is full".
 
-    Иначе на миг недоступный каталог vault отправлял бы каждое пришедшее
-    сообщение в необратимый FAILED с ответом «освободи место», который ложь.
+    Otherwise a vault directory that is briefly unavailable would send every incoming
+    message to an irreversible FAILED with a "free up some space" reply, which is false.
     """
     cfg, store, index, git = env
     pipe = Pipeline(cfg, store, index, git)
@@ -1092,18 +1092,18 @@ def test_unreadable_vault_is_retried_not_declared_full(
     assert result.state is State.RECEIVED
     assert result.disk_full is False
     assert result.error is not None
-    # Главное: сообщение осталось в очереди и доиграется само.
+    # The main point: the message stayed in the queue and will be replayed on its own.
     assert [(m.chat_id, m.message_id) for m in store.pending()] == [(1, 100)]
 
 
 def test_low_space_adopts_the_orphan_instead_of_abandoning_it(
     env: Env, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Готовую заметку нельзя похоронить отказом по месту.
+    """A finished note must not be buried by a space refusal.
 
-    Окно между записью файла и переходом в NOTED — ровно то, для которого
-    существует поиск своей заметки. Проверка места, стоящая до него, отказала бы
-    и ответила «заметка не создана», пока файл лежит в Inbox.
+    The window between writing the file and moving to NOTED is exactly the one the lookup
+    of the bot's own note exists for. A space check placed before it would refuse and
+    answer "note not created" while the file is sitting in Inbox.
     """
     cfg, store, index, git = env
     pipe = Pipeline(cfg, store, index, git)
@@ -1136,11 +1136,11 @@ def test_low_space_adopts_the_orphan_instead_of_abandoning_it(
 
 
 def test_bot_note_becomes_a_link_target_for_later_messages(env: Env) -> None:
-    """Заметка бота обязана быть достижимой целью ссылки.
+    """A bot note must be a reachable link target.
 
-    Ключи сопоставления строятся из имени файла, а бот называет файлы датой и
-    латинским слагом: без человеческого заголовка в aliases русская речь не
-    совпала бы с заметкой бота никогда, и граф оставался бы пустым.
+    Matching keys are built from the file name, and the bot names files with a date and a
+    Latin slug: without a human-readable title in aliases, Russian speech would never
+    match a bot note, and the graph would stay empty.
     """
     cfg, store, index, git = env
     pipe = Pipeline(cfg, store, index, git)
@@ -1173,7 +1173,7 @@ def test_note_carries_its_human_title_as_alias(env: Env) -> None:
 
 
 def test_validation_drops_links_that_do_not_exist(env: Env) -> None:
-    """Единственное, что стоит между владельцем и выдуманными ссылками."""
+    """The only thing standing between the owner and invented links."""
     _cfg, _store, index, _git = env
     index.rebuild()
     raw = json.dumps(
@@ -1185,7 +1185,7 @@ def test_validation_drops_links_that_do_not_exist(env: Env) -> None:
 
 
 def test_validation_moves_an_existing_name_from_concepts_to_links(env: Env) -> None:
-    """Имя, которое уже есть в vault, — это связь, а не новый концепт."""
+    """A name that already exists in the vault is a link, not a new concept."""
     _cfg, _store, index, _git = env
     index.rebuild()
     raw = '{"title": "т", "links": [], "new_concepts": ["докер", "PostgreSQL"]}'
@@ -1218,7 +1218,7 @@ def test_validation_refuses_concept_names_that_would_break_a_link(env: Env) -> N
 
 
 def test_validation_keeps_names_that_only_look_dangerous(env: Env) -> None:
-    """Запрет не должен быть шире нужного: точка внутри имени законна."""
+    """The ban must not be wider than necessary: a dot inside a name is legitimate."""
     _cfg, _store, index, _git = env
     index.rebuild()
     good = ["Node.js", "C++", "PostgreSQL 16"]
@@ -1235,16 +1235,16 @@ def test_validation_enforces_the_budget_links_first(env: Env) -> None:
     )
     result = validate_enrichment(raw, index, budget=2)
     assert result.links == ("Docker",)
-    # Существующая заметка занимает первое место в бюджете, концепту остаётся одно:
-    # связь с тем, что уже есть, ценнее обещания нового файла.
+    # An existing note takes the first slot in the budget, leaving one for the concept:
+    # a link to something that already exists is worth more than the promise of a new file.
     assert result.new_concepts == ("Redis",)
 
 
 def test_validation_truncates_links_when_they_exceed_the_budget(env: Env) -> None:
-    """Связей должно быть БОЛЬШЕ бюджета, иначе обрезка не проверяется.
+    """There must be MORE links than the budget, otherwise truncation goes untested.
 
-    В тесте про порядок связь одна при бюджете два, и удаление обрезки его не валит.
-    Здесь три существующие заметки при бюджете два.
+    In the ordering test there is one link with a budget of two, and removing truncation
+    does not fail it. Here there are three existing notes with a budget of two.
     """
     cfg, _store, index, _git = env
     for name in ("Redis", "Nginx"):
@@ -1294,16 +1294,16 @@ def test_validation_drops_duplicates(env: Env) -> None:
         ensure_ascii=False,
     )
     result = validate_enrichment(raw, index, budget=5)
-    # "Docker" и "докер" — одна и та же заметка: алиас не должен давать второе ребро.
+    # "Docker" and "докер" are the same note: the alias must not produce a second edge.
     assert result.links == ("Docker",)
     assert result.new_concepts == ("Redis",)
 
 
 def test_validation_links_an_nfd_name_instead_of_making_a_duplicate(env: Env) -> None:
-    """NFD-форма существующего имени — это связь, а не новый концепт.
+    """The NFD form of an existing name is a link, not a new concept.
 
-    Без нормализации получился бы второй файл про то же самое, а на macOS ещё и
-    коллизия имени.
+    Without normalization a second file about the same thing would appear, and on macOS
+    a name collision as well.
     """
     import unicodedata
 
@@ -1319,7 +1319,7 @@ def test_validation_links_an_nfd_name_instead_of_making_a_duplicate(env: Env) ->
 
 
 def test_validation_deduplicates_concepts_by_index_key(env: Env) -> None:
-    """Три написания одного имени не должны дать три файла."""
+    """Three spellings of one name must not yield three files."""
     _cfg, _store, index, _git = env
     index.rebuild()
     raw = json.dumps(
@@ -1344,7 +1344,7 @@ def test_validation_deduplicates_concepts_by_index_key(env: Env) -> None:
     ],
 )
 def test_validation_refuses_unusable_concept_names(env: Env, name: str) -> None:
-    """Каждое имя проверяется по одному: общий список не отличает причину отказа."""
+    """Each name is checked on its own: a shared list cannot tell the reason for a refusal."""
     _cfg, _store, index, _git = env
     index.rebuild()
     raw = json.dumps({"title": "т", "links": [], "new_concepts": [name]}, ensure_ascii=False)
@@ -1353,7 +1353,7 @@ def test_validation_refuses_unusable_concept_names(env: Env, name: str) -> None:
 
 @pytest.mark.parametrize("name", ["ab", "x" * 60, "Node.js", "C++", "100% надёжности"])
 def test_validation_keeps_names_at_the_edges_of_the_rule(env: Env, name: str) -> None:
-    """Границы длины и законные символы: запрет не должен быть шире нужного."""
+    """Length limits and legal characters: the ban must not be wider than necessary."""
     _cfg, _store, index, _git = env
     index.rebuild()
     raw = json.dumps({"title": "т", "links": [], "new_concepts": [name]}, ensure_ascii=False)
@@ -1378,7 +1378,7 @@ def test_validation_keeps_titles_at_the_edges(env: Env, length: int) -> None:
 
 
 def test_validation_strips_wikilink_brackets_from_the_title(env: Env) -> None:
-    """Заголовок уходит в H1, и [[Docker]] там стал бы ссылкой, которую не просили."""
+    """The title goes into the H1, and [[Docker]] there would become an unrequested link."""
     _cfg, _store, index, _git = env
     index.rebuild()
     raw = json.dumps(
@@ -1390,7 +1390,7 @@ def test_validation_strips_wikilink_brackets_from_the_title(env: Env) -> None:
 
 @pytest.mark.parametrize("budget", [0, -1])
 def test_validation_gives_nothing_on_a_non_positive_budget(env: Env, budget: int) -> None:
-    """При -1 срез links[:-1] пропустил бы все связи, кроме последней."""
+    """With -1 the slice links[:-1] would drop all links except the last one."""
     _cfg, _store, index, _git = env
     for name in ("Redis", "Nginx"):
         (_cfg.vault_path / "Inbox" / f"{name}.md").write_text(f"# {name}\n", encoding="utf-8")
@@ -1405,7 +1405,7 @@ def test_validation_gives_nothing_on_a_non_positive_budget(env: Env, budget: int
 
 
 def test_validation_does_not_link_the_same_note_twice(env: Env) -> None:
-    """«Docker» в links и «докер» в new_concepts — одна заметка, одно ребро."""
+    """«Docker» in links and «докер» in new_concepts are one note, one edge."""
     _cfg, _store, index, _git = env
     index.rebuild()
     raw = json.dumps(
@@ -1416,10 +1416,10 @@ def test_validation_does_not_link_the_same_note_twice(env: Env) -> None:
 
 
 def test_validation_caps_the_input_before_checking_it(env: Env) -> None:
-    """Элементы за пределом ста не проверяются: ответ режется до проверок.
+    """Items beyond the hundredth are not checked: the response is cut before the checks.
 
-    Заметка Docker стоит сто первой, после ста выдуманных имён. Без среза она дошла бы
-    до результата; со срезом её не видно вовсе.
+    The Docker note comes one hundred and first, after a hundred invented names. Without
+    the slice it would reach the result; with the slice it is not seen at all.
     """
     _cfg, _store, index, _git = env
     index.rebuild()
@@ -1432,7 +1432,7 @@ def test_validation_caps_the_input_before_checking_it(env: Env) -> None:
 
 
 def test_validation_strips_outer_spaces_from_concept_names(env: Env) -> None:
-    """ " Redis " дало бы файл " Redis .md" и второй концепт рядом с "Redis"."""
+    """ " Redis " would produce the file " Redis .md" and a second concept next to "Redis"."""
     _cfg, _store, index, _git = env
     index.rebuild()
     raw = json.dumps(
@@ -1444,11 +1444,11 @@ def test_validation_strips_outer_spaces_from_concept_names(env: Env) -> None:
 
 @pytest.mark.parametrize("answer", ["[" * 100000, '{"title": "т", "links": "строка"}'])
 def test_validation_survives_an_unusable_answer(env: Env, answer: str) -> None:
-    """Непригодный ответ даёт пустой результат, а не исключение.
+    """An unusable response yields an empty result, not an exception.
 
-    json.loads на вложенном мусоре поднимает RecursionError, который не подкласс
-    ValueError: прежний except его не ловил, и функция падала, то есть модель мешала
-    заметке появиться.
+    json.loads on nested garbage raises RecursionError, which is not a subclass of
+    ValueError: the old except did not catch it, and the function crashed, meaning the
+    model prevented the note from appearing.
     """
     _cfg, _store, index, _git = env
     index.rebuild()
@@ -1456,7 +1456,7 @@ def test_validation_survives_an_unusable_answer(env: Env, answer: str) -> None:
 
 
 class FakeEnricher:
-    """Запоминает аргументы: без этого _enrich_inputs не проверяется ничем."""
+    """Records the arguments: without this, _enrich_inputs is not checked by anything."""
 
     def __init__(
         self, result: Enrichment | None = None, error: Exception | None = None
@@ -1481,7 +1481,7 @@ class FakeEnricher:
 
 
 def test_model_title_goes_to_heading_and_aliases_not_to_filename(env: Env) -> None:
-    """Имя файла детерминированное: иначе повтор после падения дал бы вторую заметку."""
+    """The file name is deterministic: otherwise a retry after a crash makes a second note."""
     cfg, store, index, git = env
     pipe = Pipeline(cfg, store, index, git, enricher=FakeEnricher())
     pipe.submit_text(123456789, 100, "цветы лучше лампочек")
@@ -1500,7 +1500,7 @@ def test_model_title_goes_to_heading_and_aliases_not_to_filename(env: Env) -> No
 def test_enrichment_is_stored_and_reused_after_a_crash(
     env: Env, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Повтор не зовёт модель заново: содержимое заметки одинаково у всех попыток."""
+    """A retry does not call the model again: the note content is the same for all attempts."""
     cfg, store, index, git = env
     enricher = FakeEnricher()
     pipe = Pipeline(cfg, store, index, git, enricher=enricher)
@@ -1544,17 +1544,18 @@ def test_enrichment_failure_still_produces_a_note(
     text = (cfg.vault_path / str(result.note_rel)).read_text(encoding="utf-8")
     assert "# цветы лучше лампочек" in text
     record = next(r for r in caplog.records if "обогащение" in r.getMessage())
-    # Проверяется содержимое, а не «не None»: при exc_info=False logging кладёт в
-    # запись именно False, и `is not None` проходит при ВЫКЛЮЧЕННОЙ трассировке.
+    # The content is checked, not "is not None": with exc_info=False, logging stores
+    # exactly False in the record, and `is not None` passes even with tracing DISABLED.
     assert record.exc_info, "без трассировки ошибка в нашем коде не видна"
     assert isinstance(record.exc_info[1], EnrichError), record.exc_info
 
 
 def test_enrichment_is_never_retried(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Одна попытка на сообщение: ENRICHED без ответа означает «пробовали», не «удалось».
+    """One attempt per message: ENRICHED without a response means "tried", not "succeeded".
 
-    Проверка идёт через сбой записи: после успешной записи сообщение уходит в
-    COMMITTED и повторный проход его не трогает, так что без сбоя тест был бы пустым.
+    The check goes through a write failure: after a successful write the message moves to
+    COMMITTED and a repeat pass does not touch it, so without the failure the test would
+    be vacuous.
     """
     cfg, store, index, git = env
     enricher = FakeEnricher(error=EnrichError("таймаут"))
@@ -1633,12 +1634,12 @@ def test_model_links_appear_in_the_note(env: Env) -> None:
     ],
 )
 def test_validation_refuses_names_a_file_or_a_link_cannot_carry(env: Env, name: str) -> None:
-    """По одному входу на символ: общий список не отличает причину отказа.
+    """One input per character: a shared list cannot tell the reason for a refusal.
 
-    Одиночный суррогат — самый опасный: write_text бросает на нём UnicodeEncodeError,
-    а это ValueError, не OSError, и в конвейере его не ловит никто. Невидимые символы
-    дают файл, неотличимый на глаз от настоящего. "C#" отбрасывается верно: [[C#]] в
-    Obsidian означает ссылку на заголовок.
+    A lone surrogate is the most dangerous: write_text raises UnicodeEncodeError on it,
+    which is a ValueError, not an OSError, and nothing in the pipeline catches it.
+    Invisible characters produce a file indistinguishable by eye from the real one. "C#"
+    is correctly rejected: [[C#]] in Obsidian means a link to a heading.
     """
     _cfg, _store, index, _git = env
     index.rebuild()
@@ -1647,7 +1648,7 @@ def test_validation_refuses_names_a_file_or_a_link_cannot_carry(env: Env, name: 
 
 
 def test_validation_normalizes_a_concept_name_to_nfc(env: Env) -> None:
-    """Мутация NFC в имени концепта выживала: теста на NFD-имя НОВОГО концепта не было."""
+    """The NFC mutation in the concept name survived: no test used an NFD NEW concept name."""
     import unicodedata
 
     _cfg, _store, index, _git = env
@@ -1659,7 +1660,7 @@ def test_validation_normalizes_a_concept_name_to_nfc(env: Env) -> None:
 
 
 def test_validation_normalizes_the_title_to_nfc(env: Env) -> None:
-    """Мутация NFC в заголовке тоже выживала."""
+    """The NFC mutation in the title survived too."""
     import unicodedata
 
     _cfg, _store, index, _git = env
@@ -1670,7 +1671,7 @@ def test_validation_normalizes_the_title_to_nfc(env: Env) -> None:
 
 
 def test_validation_keeps_the_last_suggestion_inside_the_cap(env: Env) -> None:
-    """Срез фиксировался только сверху: мутации 100→99 и 100→50 выживали."""
+    """The slice was pinned only from above: the 100->99 and 100->50 mutations survived."""
     _cfg, _store, index, _git = env
     index.rebuild()
     concepts = [f"Концепт{i:03d}" for i in range(99)] + ["Последний"]
@@ -1681,9 +1682,9 @@ def test_validation_keeps_the_last_suggestion_inside_the_cap(env: Env) -> None:
 
 
 def test_validation_drops_a_name_the_index_cannot_tokenize(env: Env) -> None:
-    """Предел токенайзера, а не решение про языки: пустой ключ — не концепт.
+    """A tokenizer limit, not a decision about languages: an empty key is not a concept.
 
-    Закрепляет настоящее правило вместо прежней мёртвой проверки на буквы и цифры.
+    Pins down the real rule in place of the former dead check for letters and digits.
     """
     _cfg, _store, index, _git = env
     index.rebuild()
@@ -1695,7 +1696,7 @@ def test_validation_drops_a_name_the_index_cannot_tokenize(env: Env) -> None:
 
 
 def test_model_gets_candidates_and_concepts_in_the_right_places(env: Env) -> None:
-    """Аргументы можно было поменять местами, и ни один тест этого не замечал."""
+    """The arguments could be swapped, and no test noticed."""
     cfg, store, index, git = env
     store.bump_concept("PostgreSQL", "Inbox/x.md")
     enricher = FakeEnricher()
@@ -1710,7 +1711,7 @@ def test_model_gets_candidates_and_concepts_in_the_right_places(env: Env) -> Non
 
 
 def test_exact_matches_come_first_among_candidates(env: Env) -> None:
-    """Дословные совпадения впереди: при лимите модель должна увидеть именно их."""
+    """Verbatim matches come first: under the limit the model must see exactly those."""
     cfg, store, index, git = env
     for name in ("Aaa", "Bbb"):
         (cfg.vault_path / "Inbox" / f"{name}.md").write_text(f"# {name}\n", encoding="utf-8")
@@ -1737,7 +1738,7 @@ def test_candidate_list_is_capped(env: Env) -> None:
 
 
 def test_merged_links_are_capped_with_model_suggestions_first(env: Env) -> None:
-    """Срез по бюджету в слиянии: дословное совпадение идёт после предложений модели."""
+    """Budget slice in the merge: the verbatim match comes after the model's suggestions."""
     cfg, store, index, git = env
     names = [f"Заметка{i}" for i in range(cfg.max_links_per_note)]
     for name in names:
@@ -1777,11 +1778,11 @@ def test_a_new_concept_reaches_the_note_as_a_link(env: Env) -> None:
 def test_a_non_enrich_error_does_not_cost_a_second_model_call(
     env: Env, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Главная находка ревью: узкий except давал бесконечный платный цикл.
+    """The main review finding: a narrow except produced an endless paid loop.
 
-    Проверка идёт через сбой записи. Без него сообщение в том же проходе уходит в
-    COMMITTED, повторный проход его не трогает, и `calls == 1` было бы истинно даже
-    с выключенной пометкой ENRICHED — то есть тест проходил бы со сломанным кодом.
+    The check goes through a write failure. Without it the message moves to COMMITTED in
+    the same pass, a repeat pass does not touch it, and `calls == 1` would hold even with
+    the ENRICHED mark disabled, so the test would pass with broken code.
     """
     cfg, store, index, git = env
     enricher = FakeEnricher(error=ValueError("чужая реализация сломалась"))
@@ -1806,10 +1807,10 @@ def test_a_non_enrich_error_does_not_cost_a_second_model_call(
 
 
 def test_an_unstorable_answer_does_not_cost_a_second_model_call(env: Env) -> None:
-    """Сбой сохранения ответа тоже обязан означать «пробовали».
+    """A failure to save the response must also mean "tried".
 
-    Запись заметки заодно обрывается: иначе заметка пишется в том же проходе, и повтор
-    уже нечего было бы считать.
+    The note write is aborted as well: otherwise the note is written in the same pass and
+    there would be nothing left to count on the retry.
     """
     cfg, store, index, git = env
     enricher = FakeEnricher()
@@ -1842,7 +1843,7 @@ def test_an_unstorable_answer_does_not_cost_a_second_model_call(env: Env) -> Non
 
 @pytest.mark.parametrize("transcript", ["", "   ", "\n\t "])
 def test_a_blank_transcript_does_not_reach_the_model(env: Env, transcript: str) -> None:
-    """Защита на пустую строку не ловила пробельную: вызов был платным и бессмысленным."""
+    """The empty-string guard missed a whitespace-only one: the call was paid and pointless."""
     cfg, store, index, git = env
     enricher = FakeEnricher()
     pipe = Pipeline(cfg, store, index, git, enricher=enricher)
@@ -1853,10 +1854,10 @@ def test_a_blank_transcript_does_not_reach_the_model(env: Env, transcript: str) 
 
 @pytest.mark.parametrize("failure", [EnrichError("провайдер молчит"), ValueError("наш баг")])
 def test_error_text_never_reaches_last_error(env: Env, failure: Exception) -> None:
-    """В базе редактирования нет, а текст ошибки SDK может содержать фрагмент ключа.
+    """The database does no redaction, while an SDK error text may include a key fragment.
 
-    Значение читается из самой записи перехода: позже _retry_later или _write
-    перезапишут last_error, и итоговое состояние сообщения для этого не годится.
+    The value is read from the transition record itself: later _retry_later or _write
+    overwrite last_error, so the message's final state is no good for this.
     """
     cfg, store, index, git = env
     enricher = FakeEnricher(error=failure)
@@ -1883,10 +1884,10 @@ def test_error_text_never_reaches_last_error(env: Env, failure: Exception) -> No
 def test_our_own_bug_in_enrichment_is_logged_at_error_level(
     env: Env, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Отказ провайдера и наш баг обязаны различаться в журнале.
+    """A provider refusal and our own bug must be distinguishable in the log.
 
-    Наш баг повторится на каждом сообщении, а в Result не попадёт: _write обнулит
-    last_error. Один WARNING на сообщение для этого мало.
+    Our bug will recur on every message, yet it will not reach Result: _write clears
+    last_error. A single WARNING per message is not enough for this.
     """
     cfg, store, index, git = env
     pipe = Pipeline(cfg, store, index, git, enricher=FakeEnricher(error=ValueError("наш баг")))
@@ -1908,10 +1909,10 @@ def test_our_own_bug_in_enrichment_is_logged_at_error_level(
 def test_a_vault_read_failure_defers_instead_of_losing_enrichment(
     env: Env, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """OSError при сборке кандидатов обязан откладывать сообщение, а не терять его.
+    """An OSError while assembling candidates must defer the message, not lose it.
 
-    Перехват OSError в _enrich был бы регрессом: после мигнувшего диска сообщение
-    осталось бы без обогащения навсегда.
+    Catching OSError in _enrich would be a regression: after a flickering disk the
+    message would stay without enrichment forever.
     """
     cfg, store, index, git = env
     enricher = FakeEnricher()
@@ -1935,7 +1936,7 @@ def test_a_vault_read_failure_defers_instead_of_losing_enrichment(
 
 
 def test_candidates_have_no_duplicates(env: Env) -> None:
-    """Дубль в промпте — потраченные токены и худший выбор модели."""
+    """A duplicate in the prompt means wasted tokens and a worse model choice."""
     cfg, store, index, git = env
     enricher = FakeEnricher()
     pipe = Pipeline(cfg, store, index, git, enricher=enricher)
@@ -1945,12 +1946,13 @@ def test_candidates_have_no_duplicates(env: Env) -> None:
 
 
 def test_candidates_beyond_exact_matches_are_alphabetical(env: Env) -> None:
-    """Порядок обязан быть определённым: иначе состав промпта зависит от обхода ФС.
+    """The order must be well defined: otherwise the prompt contents depend on FS traversal.
 
-    Индекс отдаёт записи по пути, а не по заголовку; каталог Archive нарочно ставит
-    путь и заголовок в разный порядок, иначе мутация сортировки осталась бы незаметной.
-    Алиас идёт сразу за своим заголовком, а не в конце списка: обрезка по лимиту не
-    должна отрывать имя заметки от того, под которым её знает человек.
+    The index returns entries by path, not by title; the Archive directory deliberately
+    puts the path and the title in different orders, otherwise a mutation of the sorting
+    would go unnoticed. An alias comes right after its own title, not at the end of the
+    list: truncation by the limit must not separate a note's name from the one under which
+    a person knows it.
     """
     cfg, store, index, git = env
     (cfg.vault_path / "Archive").mkdir()
@@ -1965,10 +1967,10 @@ def test_candidates_beyond_exact_matches_are_alphabetical(env: Env) -> None:
 
 
 def test_exact_match_limit_is_passed_through(env: Env) -> None:
-    """Лимит дословных совпадений не проверялся: find_mentions(limit=1) проходил.
+    """The limit on verbatim matches was not checked: find_mentions(limit=1) passed.
 
-    Aaa и Bbb стоят раньше по алфавиту: с урезанным лимитом они вытеснили бы
-    совпадения из головы списка.
+    Aaa and Bbb come earlier alphabetically: with a reduced limit they would have crowded
+    out the matches from the head of the list.
     """
     cfg, store, index, git = env
     for name in ("Aaa", "Bbb", "Redis", "Nginx"):
@@ -1983,7 +1985,7 @@ def test_exact_match_limit_is_passed_through(env: Env) -> None:
 
 
 def test_first_concept_mention_creates_no_file_but_leaves_a_link(env: Env) -> None:
-    """До порога ссылка висит нерезолвнутой: Obsidian такие держит спокойно."""
+    """Until the threshold the link hangs unresolved: Obsidian handles such links calmly."""
     cfg, store, index, git = env
     enricher = FakeEnricher(Enrichment("Про базы", (), ("PostgreSQL",)))
     pipe = Pipeline(cfg, store, index, git, enricher=enricher)
@@ -2044,8 +2046,8 @@ def test_concept_note_rides_in_the_same_commit_as_the_note(env: Env) -> None:
 
 
 def test_every_commit_only_adds_files(env: Env) -> None:
-    """Инвариант: бот не правит существующие файлы, иначе слияние перестанет быть
-    быстрой перемоткой."""
+    """Invariant: the bot does not edit existing files, otherwise the merge would stop being
+    a fast-forward."""
     cfg, store, index, git = env
     enricher = FakeEnricher(Enrichment("Про базы", (), ("PostgreSQL",)))
     pipe = Pipeline(cfg, store, index, git, enricher=enricher)
@@ -2060,7 +2062,7 @@ def test_every_commit_only_adds_files(env: Env) -> None:
         capture_output=True,
         text=True,
     ).stdout.split()
-    for rev in revs[:-1]:  # последний — seed-коммит фикстуры
+    for rev in revs[:-1]:  # the last one is the fixture's seed commit
         statuses = subprocess.run(
             ["git", "show", "--name-status", "--format=", rev],
             cwd=cfg.vault_path,
@@ -2071,13 +2073,13 @@ def test_every_commit_only_adds_files(env: Env) -> None:
         for line in statuses:
             if not line.strip():
                 continue
-            # Имена заметок содержат пробелы, поэтому разбор только по первому табу.
+            # Note names contain spaces, so parse only on the first tab.
             status = line.split("\t", 1)[0]
             assert status == "A", f"коммит {rev[:8]} не только добавляет: {line}"
 
 
 def test_adopted_note_does_not_bump_concepts_again(env: Env) -> None:
-    """Подхват своей заметки после падения не должен считать концепт дважды."""
+    """Picking up the bot's own note after a crash must not count the concept twice."""
     cfg, store, index, git = env
     enricher = FakeEnricher(Enrichment("Про базы", (), ("PostgreSQL",)))
     pipe = Pipeline(cfg, store, index, git, enricher=enricher)
@@ -2097,9 +2099,9 @@ def test_adopted_note_does_not_bump_concepts_again(env: Env) -> None:
     mp.undo()
 
     pipe.drive(123456789, 100)
-    # Подхват не считает концепт второй раз: файла быть ещё не должно. Без этой
-    # проверки тест из брифа проходил и при двойном счёте, потому что второе
-    # сообщение всё равно доводило файл до того же итогового состояния.
+    # Picking up does not count the concept a second time: the file must not exist yet.
+    # Without this check the test from the brief passed even with double counting, because
+    # the second message still brought the file to the same final state.
     assert not (cfg.vault_path / cfg.concepts_dir).exists()
     pipe.submit_text(123456789, 101, "опять возился с базой")
     pipe.drive(123456789, 101)
@@ -2121,9 +2123,9 @@ def test_concept_note_path_is_recorded_in_store(env: Env) -> None:
 
 
 def test_existing_concept_file_is_never_duplicated_under_a_suffix(env: Env) -> None:
-    """write_note при занятом имени добавляет суффикс; без проверки на месте на
-    третьем упоминании появился бы PostgreSQL-2.md. Через drive до этого не
-    дойти (индекс уже знает файл и перекладывает имя в связи), поэтому прямой вызов."""
+    """write_note with a taken name adds a suffix; without the check, PostgreSQL-2.md would
+    have appeared on the third mention. It cannot be reached through drive (the index
+    already knows the file and moves the name into the links), hence the direct call."""
     cfg, store, index, git = env
     pipe = Pipeline(cfg, store, index, git)
     pipe.submit_text(123456789, 100, "база данных")
@@ -2141,7 +2143,7 @@ def test_existing_concept_file_is_never_duplicated_under_a_suffix(env: Env) -> N
 def test_concept_write_failure_does_not_defer_the_note(
     env: Env, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Основная заметка не должна страдать от сбоя записи концепта."""
+    """The main note must not suffer from a concept write failure."""
     cfg, store, index, git = env
     enricher = FakeEnricher(Enrichment("Про базы", (), ("PostgreSQL",)))
     pipe = Pipeline(cfg, store, index, git, enricher=enricher)
@@ -2172,11 +2174,11 @@ def test_concept_write_failure_does_not_defer_the_note(
 def test_a_concept_file_written_before_a_crash_still_gets_committed(
     env: Env, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Окно между записью файла концепта и переходом в NOTED.
+    """The window between writing the concept file and moving to NOTED.
 
-    Без сбора путей на подхвате файл концепта оставался вне git навсегда: подхват
-    возвращал пустой список, а следующее упоминание видело target.exists() и
-    пропускало его. На Pi ссылка резолвилась, на маке нет.
+    Without collecting paths on pickup, the concept file stayed outside git forever: the
+    pickup returned an empty list, and the next mention saw target.exists() and skipped
+    it. On the Pi the link resolved; on the Mac it did not.
     """
     cfg, store, index, git = env
     enricher = FakeEnricher(Enrichment("Про базы", (), ("PostgreSQL",)))
@@ -2224,7 +2226,7 @@ def test_a_concept_file_written_before_a_crash_still_gets_committed(
 
 
 def test_adoption_without_concepts_commits_only_the_note(env: Env) -> None:
-    """Сбор путей не должен тащить в коммит лишнее, когда концептов не было."""
+    """Collecting paths must not pull extras into the commit when there were no concepts."""
     cfg, store, index, git = env
     enricher = FakeEnricher(Enrichment("Заголовок", (), ()))
     pipe = Pipeline(cfg, store, index, git, enricher=enricher)
@@ -2244,10 +2246,11 @@ def test_adoption_without_concepts_commits_only_the_note(env: Env) -> None:
 
 
 def test_a_concept_file_survives_a_flaky_fetch(env: Env) -> None:
-    """Путь, для которого не нужно ни падения, ни перезапуска.
+    """A path that needs neither a crash nor a restart.
 
-    Один сбой fetch — и прежняя версия оставляла файл концепта вне git навсегда:
-    на следующем проходе сообщение уже в NOTED, а ветка NOTED отдавала пустой список.
+    A single fetch failure and the old version left the concept file outside git forever:
+    on the next pass the message is already in NOTED, and the NOTED branch returned an
+    empty list.
     """
     cfg, store, index, git = env
     enricher = FakeEnricher(Enrichment("Про базы", (), ("PostgreSQL",)))
@@ -2285,11 +2288,11 @@ def test_a_concept_file_survives_a_flaky_fetch(env: Env) -> None:
 def test_a_concept_file_written_before_a_crash_survives_a_fresh_index(
     env: Env, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Тот же сценарий, что прежний тест, но с пересобранным индексом.
+    """The same scenario as the previous test, but with a rebuilt index.
 
-    Прежний тест проходил со сломанным кодом только потому, что между падением и
-    подхватом индекс не пересобирался. Одна строка index.rebuild() — ровно там, где
-    её делает __main__ при старте, — его роняла.
+    The previous test passed with broken code only because the index was not rebuilt
+    between the crash and the pickup. A single index.rebuild() line, exactly where
+    __main__ makes it at startup, made it fail.
     """
     cfg, store, index, git = env
     enricher = FakeEnricher(Enrichment("Про базы", (), ("PostgreSQL",)))
@@ -2311,7 +2314,7 @@ def test_a_concept_file_written_before_a_crash_survives_a_fresh_index(
         with pytest.raises(RuntimeError):
             pipe.drive(123456789, 101)
 
-    index.rebuild()  # как при старте процесса
+    index.rebuild()  # as at process startup
     pipe.drive(123456789, 101)
 
     tracked = subprocess.run(
@@ -2337,7 +2340,7 @@ def test_a_concept_file_written_before_a_crash_survives_a_fresh_index(
 def test_validation_refuses_a_title_with_invisible_or_control_characters(
     env: Env, title: str
 ) -> None:
-    """NUL делает заметку бинарной для git, невидимые символы ломают frontmatter."""
+    """NUL makes a note binary for git, invisible characters break the frontmatter."""
     _cfg, _store, index, _git = env
     index.rebuild()
     raw = json.dumps({"title": title, "links": [], "new_concepts": []}, ensure_ascii=False)
@@ -2349,7 +2352,7 @@ def test_validation_refuses_a_title_with_invisible_or_control_characters(
     ["Что такое Redis?", "C# и .NET", "Проект: итоги", 'Цитата "в кавычках"', "A * B"],
 )
 def test_validation_keeps_a_title_a_filename_could_not_carry(env: Env, title: str) -> None:
-    """Для заголовка набор мягче, чем для имени концепта: он не станет именем файла."""
+    """The set is softer for a title than for a concept name: it will not become a file name."""
     _cfg, _store, index, _git = env
     index.rebuild()
     raw = json.dumps({"title": title, "links": [], "new_concepts": []}, ensure_ascii=False)
@@ -2357,14 +2360,14 @@ def test_validation_keeps_a_title_a_filename_could_not_carry(env: Env, title: st
 
 
 def test_validation_collapses_real_whitespace_in_a_title(env: Env) -> None:
-    """Перевод строки от модели — не повод терять заголовок.
+    """A newline from the model is no reason to lose the title.
 
-    Проверка на невидимое идёт по уже сжатой строке, и это решение, а не недосмотр:
-    str.split() настоящие пробельные символы убирает сам, а лишний \\n в ответе
-    модели — случай частый, и отказ от заголовка из-за него был бы тихой потерей
-    качества на каждой заметке. Тест держит это решение явным: в брифе финальной
-    волны такой заголовок стоял в списке отвергаемых, и там он противоречил
-    и коду, и собственному обоснованию правила.
+    The invisible-character check runs on the already collapsed string, and this is a
+    decision, not an oversight: str.split() removes real whitespace characters itself,
+    while a stray \\n in the model's response is common, and rejecting the title because of
+    it would be a silent loss of quality on every note. The test keeps this decision
+    explicit: in the final wave's brief such a title was on the list of rejected ones,
+    where it contradicted both the code and the rule's own rationale.
     """
     _cfg, _store, index, _git = env
     index.rebuild()
@@ -2376,11 +2379,11 @@ def test_validation_collapses_real_whitespace_in_a_title(env: Env) -> None:
 
 
 def test_an_oserror_from_the_model_does_not_buy_a_second_call(env: Env) -> None:
-    """Запрос уже оплачен, значит повтор недопустим даже для OSError.
+    """The request is already paid for, so a retry is unacceptable even for an OSError.
 
-    Чужая реализация Enricher может выпустить подкласс OSError из транспорта после
-    оплаченного запроса. Прежний код пробрасывал его в _retry_later, состояние не
-    двигалось, и каждый проход платил снова.
+    A third-party Enricher implementation may raise an OSError subclass from the transport
+    after a paid request. The old code propagated it into _retry_later, the state did not
+    advance, and every pass paid again.
     """
     cfg, store, index, git = env
     enricher = FakeEnricher(error=ConnectionResetError("соединение сброшено"))
@@ -2394,7 +2397,7 @@ def test_an_oserror_from_the_model_does_not_buy_a_second_call(env: Env) -> None:
 
 
 def test_the_owner_learns_that_enrichment_failed(env: Env) -> None:
-    """Иначе «модель молчала весь день» неотличимо от «связей не нашлось»."""
+    """Otherwise "the model was silent all day" is indistinguishable from "no links found"."""
     cfg, store, index, git = env
     pipe = Pipeline(cfg, store, index, git, enricher=FakeEnricher(error=EnrichError("молчит")))
     pipe.submit_text(123456789, 100, "цветы лучше лампочек")
@@ -2415,10 +2418,10 @@ def test_a_successful_enrichment_says_nothing_about_failure(env: Env) -> None:
 
 
 def test_human_named_notes_are_not_crowded_out_by_bot_dates(env: Env) -> None:
-    """Самый вероятный способ потерять пользу от фазы 3, и он незаметен.
+    """The most likely way to lose the benefit of phase 3, and it is unnoticeable.
 
-    Имя заметки бота начинается с даты, поэтому по алфавиту даты идут раньше букв.
-    На шестидесяти заметках в шортлист не попадало ни одной содержательной.
+    A bot note's name starts with a date, so dates sort before letters alphabetically.
+    With sixty notes, not a single substantive one made it into the shortlist.
     """
     cfg, store, index, git = env
     for i in range(60):
@@ -2437,13 +2440,14 @@ def test_human_named_notes_are_not_crowded_out_by_bot_dates(env: Env) -> None:
 
 
 def test_aliases_are_offered_to_the_model(env: Env) -> None:
-    """Спека §5 обещает «имена с алиасами», и без них модель не понимает заметки бота."""
+    """Spec section 5 promises "names with aliases"; without them the model cannot make sense
+    of the bot's notes."""
     cfg, store, index, git = env
     enricher = FakeEnricher()
     pipe = Pipeline(cfg, store, index, git, enricher=enricher)
     pipe.submit_text(123456789, 100, "текст без совпадений")
     pipe.drive(123456789, 100)
-    # В фикстуре у Inbox/Docker.md есть алиас «докер».
+    # In the fixture, Inbox/Docker.md has the alias «докер».
     assert "докер" in enricher.candidates
 
 
@@ -2459,13 +2463,13 @@ def test_known_concepts_are_capped(env: Env) -> None:
 
 
 def test_a_concept_dropped_by_the_merge_budget_is_not_counted(env: Env) -> None:
-    """Та же ветка, но концепт доходит до слияния живым.
+    """The same branch, but the concept reaches the merge alive.
 
-    Тест выше её не исполняет: пять связей от модели съедают бюджет уже внутри
-    validate_enrichment, поэтому new_concepts приходит в _write пустым, и срез
-    слияния проверять нечего. Здесь модель связей не предлагает — бюджет
-    validate_enrichment концепт пропускает, — а выбрасывают его дословные
-    совпадения при слиянии, то есть ровно та ветка, ради которой фильтр добавлен.
+    The test above does not exercise it: five links from the model eat the budget already
+    inside validate_enrichment, so new_concepts arrives in _write empty and there is
+    nothing for the merge slice to check. Here the model proposes no links, so
+    validate_enrichment's budget lets the concept through, and it is the verbatim matches
+    that squeeze it out at the merge, which is exactly the branch the filter was added for.
     """
     cfg, store, index, git = env
     for name in ("Redis", "Nginx", "Kafka", "Mongo"):
@@ -2482,8 +2486,8 @@ def test_a_concept_dropped_by_the_merge_budget_is_not_counted(env: Env) -> None:
 
 
 def test_a_successful_enrichment_resets_the_attempt_counter(env: Env) -> None:
-    """Строгое == в пороге уведомления: без обнуления неудачи разных шагов
-    суммируются, и единственное уведомление о застрявшем сообщении не придёт."""
+    """Strict == in the notification threshold: without resetting the failure, failures of
+    different steps add up, and the single notification about a stuck message never comes."""
     cfg, store, index, git = env
     pipe = Pipeline(cfg, store, index, git, enricher=FakeEnricher())
     pipe.submit_text(123456789, 100, "цветы лучше лампочек")
@@ -2497,10 +2501,11 @@ def test_a_successful_enrichment_resets_the_attempt_counter(env: Env) -> None:
 
 
 def test_the_owner_learns_about_enrichment_even_when_git_is_slow(env: Env) -> None:
-    """Самый вероятный случай на Pi: пропала сеть, и отказали и модель, и git.
+    """The most likely case on the Pi: the network dropped, and both the model and git failed.
 
-    Признак сбоя выводился из пустоты колонки, а на втором проходе ветка NOTED его
-    обнуляла — владелец не узнавал о сбое ни из первого ответа, ни из второго.
+    The failure flag was derived from an empty column, and on the second pass the NOTED
+    branch cleared it, so the owner learned of the failure from neither the first reply
+    nor the second.
     """
     cfg, store, index, git = env
     pipe = Pipeline(cfg, store, index, git, enricher=FakeEnricher(error=EnrichError("молчит")))
@@ -2530,10 +2535,10 @@ def test_the_owner_learns_about_enrichment_even_when_git_is_slow(env: Env) -> No
 def test_a_voice_note_without_a_transcript_is_not_called_an_enrichment_failure(
     env: Env, tmp_path: Path
 ) -> None:
-    """Ложно-положительный признак: обогащение не пробовали, а не «не вышло».
+    """A false-positive flag: enrichment was not attempted, which is not "it failed".
 
-    Пустой транскрипт в модель не идёт, значит и сбоя не было. Вывод признака из
-    пустоты колонки давал бы здесь ложное «ответ не получен».
+    An empty transcript does not go to the model, so there was no failure either. Deriving
+    the flag from an empty column would give a false "no response received" here.
     """
     cfg, store, index, git = env
     ogg = tmp_path / "voice.ogg"
@@ -2548,7 +2553,7 @@ def test_a_voice_note_without_a_transcript_is_not_called_an_enrichment_failure(
 
 
 def test_a_repeated_drive_on_a_finished_message_claims_no_failure(env: Env) -> None:
-    """Инициализация признака вне ветки обогащения тоже не должна врать."""
+    """Initializing the flag outside the enrichment branch must not lie either."""
     cfg, store, index, git = env
     pipe = Pipeline(cfg, store, index, git, enricher=FakeEnricher())
     pipe.submit_text(123456789, 100, "цветы лучше лампочек")
@@ -2570,7 +2575,7 @@ def test_a_repeated_drive_on_a_finished_message_claims_no_failure(env: Env) -> N
     ],
 )
 def test_own_concept_paths_survives_garbage_in_the_column(env: Env, stored: str) -> None:
-    """Защитный код без теста — не защита. Мусор не должен давать исключения."""
+    """Defensive code without a test is no defense. Garbage must not raise exceptions."""
     cfg, store, index, git = env
     pipe = Pipeline(cfg, store, index, git, enricher=FakeEnricher())
     pipe.submit_text(123456789, 100, "цветы лучше лампочек")
@@ -2581,8 +2586,8 @@ def test_own_concept_paths_survives_garbage_in_the_column(env: Env, stored: str)
 
 
 def test_a_fresh_concept_is_not_squeezed_out_of_the_prompt(env: Env) -> None:
-    """Свежему концепту нужно второе упоминание, а при алфавитном тай-брейке он
-    выпадал из промпта и не получал его никогда."""
+    """A fresh concept needs a second mention, and with an alphabetical tie-break it
+    dropped out of the prompt and never got one."""
     cfg, store, index, git = env
     for i in range(60):
         store.bump_concept(f"Концепт{i:03d}", "Inbox/x.md")
@@ -2595,8 +2600,8 @@ def test_a_fresh_concept_is_not_squeezed_out_of_the_prompt(env: Env) -> None:
 
 
 def test_daily_notes_do_not_crowd_out_human_titles(env: Env) -> None:
-    """Ежедневные заметки Obsidian начинаются с цифры и вытесняли содержательные так
-    же, как заметки бота: признак обязан быть шире имени бота."""
+    """Obsidian daily notes start with a digit and crowded out substantive ones just
+    like bot notes did: the marker must be broader than the bot's name."""
     cfg, store, index, git = env
     for day in range(1, 60):
         name = f"2026-10-{day:02d}"

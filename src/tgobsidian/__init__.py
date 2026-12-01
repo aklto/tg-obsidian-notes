@@ -1,1 +1,1 @@
-"""Бот, превращающий сообщения из Telegram в заметки Obsidian."""
+"""A bot that turns Telegram messages into Obsidian notes."""

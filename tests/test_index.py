@@ -138,8 +138,8 @@ def test_rebuild_reads_block_list_aliases(tmp_path: Path):
 
 
 def test_aliases_written_by_render_note_round_trip(tmp_path: Path):
-    # Единственный тест, который пересекает границу модулей: индекс обязан читать
-    # ровно то, что пишет notes.py, включая квотированные значения, содержащие запятую.
+    # The only test that crosses the module boundary: the index must read exactly what
+    # notes.py writes, including quoted values that contain a comma.
     content = NoteContent(
         title="Docker",
         body="x",
@@ -182,7 +182,7 @@ def test_rebuild_skips_nested_ignored_dirs_but_not_note_named_like_one(tmp_path:
 
 
 def test_nfd_text_matches_an_nfc_note(tmp_path: Path) -> None:
-    """Источник может отдавать NFD, а заметка лежит в NFC."""
+    """The source may deliver NFD while the note is stored in NFC."""
     import unicodedata
 
     (tmp_path / "Inbox").mkdir()
@@ -196,7 +196,7 @@ def test_nfd_text_matches_an_nfc_note(tmp_path: Path) -> None:
 
 
 def test_dotfiles_do_not_become_index_entries(tmp_path: Path) -> None:
-    """Временный файл от убитой записи не должен стать целью ссылки."""
+    """A temporary file left by a killed write must not become a link target."""
     (tmp_path / "Inbox").mkdir()
     (tmp_path / "Inbox" / "Docker.md").write_text("# Docker\n", encoding="utf-8")
     (tmp_path / "Inbox" / ".tmp-abc123.md").write_text("# tmp\n", encoding="utf-8")

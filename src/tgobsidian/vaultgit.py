@@ -1,18 +1,18 @@
-"""Git-операции над vault. Единственный писатель, всё под локом.
+"""Git operations on the vault. The only writer; everything runs under a lock.
 
-Инвариант: бот не меняет существующие файлы, поэтому слияние всегда fast-forward.
-Расхождение историй означает, что инвариант нарушен, и бот останавливается,
-а не разрешает конфликт сам.
+Invariant: the bot never modifies existing files, so a merge is always a
+fast-forward. Diverged histories mean the invariant has been broken, and the bot
+stops instead of resolving the conflict itself.
 
-Разделение ошибок — часть контракта с конвейером:
+The split between error types is part of the contract with the pipeline:
 
-* ``InvariantViolation`` — истории разошлись, нужна остановка и человек;
-* ``PushFailed`` — пуш не удался, коммит остался на месте, нужен повтор;
-* ``GitError`` — всё остальное: грязное рабочее дерево, lock-файл, таймаут,
-  отсутствие git. Состояние vault не испорчено, повтор осмыслен.
+* ``InvariantViolation`` -- the histories diverged; stop and wait for a human;
+* ``PushFailed`` -- the push failed but the commit is still in place; retry;
+* ``GitError`` -- everything else: a dirty working tree, a lock file, a timeout,
+  git missing. The vault state is intact and a retry makes sense.
 
-Лок защищает от одновременного вызова из нескольких потоков одного процесса.
-Второй процесс бота им не остановить: на Pi systemd держит один экземпляр.
+The lock guards against simultaneous calls from several threads of one process.
+It cannot stop a second bot process: on the Pi, systemd keeps a single instance.
 """
 
 from __future__ import annotations
@@ -27,19 +27,19 @@ _NETWORK_TIMEOUT = 90.0
 
 
 class GitError(RuntimeError):
-    """Git не справился, но состояние vault не испорчено: повтор осмыслен."""
+    """Git failed, but the vault state is intact: a retry makes sense."""
 
 
-class InvariantViolation(GitError):  # noqa: N818 — имя зафиксировано контрактом
-    """Fast-forward невозможен: истории разошлись."""
+class InvariantViolation(GitError):  # noqa: N818 — name is fixed by the contract
+    """Fast-forward is impossible: the histories have diverged."""
 
 
-class PushFailed(GitError):  # noqa: N818 — имя зафиксировано контрактом
-    """Пуш не удался, коммит остался локально."""
+class PushFailed(GitError):  # noqa: N818 — name is fixed by the contract
+    """The push failed; the commit remains local."""
 
 
 def _describe(args: tuple[str, ...]) -> str:
-    """Имя подкоманды для сообщения об ошибке, в обход префиксов `-c key=value`."""
+    """Subcommand name for an error message, skipping any `-c key=value` prefixes."""
     rest = list(args)
     while rest and rest[0] == "-c":
         rest = rest[2:]
@@ -62,8 +62,8 @@ class VaultGit:
         self._remote = remote
         self._branch = branch
         self._lock = threading.Lock()
-        # Ни один вызов git не должен ждать ввода: иначе подвисший процесс
-        # держит лок и бот встаёт молча.
+        # No git call may wait for input: otherwise a hung process holds the lock
+        # and the bot stalls silently.
         self._env = {
             **os.environ,
             "GIT_TERMINAL_PROMPT": "0",
@@ -101,14 +101,14 @@ class VaultGit:
         return proc
 
     def current_sha(self) -> str:
-        """Без лока: вызывается из методов, которые лок уже держат."""
+        """Takes no lock: it is called from methods that already hold it."""
         return self._checked("rev-parse", "HEAD").stdout.strip()
 
     def _current_branch(self) -> str:
-        """Без лока: вызывается из методов, которые лок уже держат.
+        """Takes no lock: it is called from methods that already hold it.
 
-        У отсоединённого HEAD отдаёт строку ``HEAD``, то есть никогда не совпадёт
-        с именем ветки — так и нужно, коммитить туда нельзя.
+        For a detached HEAD it returns the string ``HEAD``, which never equals a
+        branch name -- as intended, since committing there is not allowed.
         """
         return self._checked("rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
 
@@ -121,19 +121,21 @@ class VaultGit:
         )
 
     def fetch_and_fast_forward(self) -> None:
-        """Подтягивает удалённую ветку.
+        """Pulls in the remote branch.
 
-        Расхождение определяется по происхождению коммитов, а не по коду возврата
-        merge: грязное рабочее дерево тоже ломает merge, но это поправимая локальная
-        проблема, а не нарушение инварианта, и останавливать из-за неё бота нельзя.
+        Divergence is determined from commit ancestry, not from the exit code of
+        merge: a dirty working tree also breaks merge, but that is a fixable local
+        problem rather than a broken invariant, and the bot must not be stopped
+        because of it.
         """
         with self._lock:
-            # Чужая ветка — худшая из возможных поломок, и притом тихая: commit ушёл бы
-            # в неё, `push <remote> <branch>` отдал бы «Everything up-to-date» с кодом 0,
-            # а origin/<branch> так и остался бы предком HEAD, то есть проверка
-            # расхождения ниже тоже промолчала бы. Владелец получал бы «заметка
-            # сохранена», пока заметки не уезжают вообще. Повод поправимый, поэтому это
-            # остановка, а не отказ: вернёшь нужную ветку — бот догонит сам.
+            # A foreign branch is the worst possible breakage, and a silent one: the
+            # commit would land on it, `push <remote> <branch>` would print
+            # "Everything up-to-date" with exit code 0, and origin/<branch> would
+            # remain an ancestor of HEAD, so the divergence check below would stay
+            # quiet too. The owner would keep getting "note saved" while no notes
+            # ever leave the machine. The cause is fixable, so this is a stop rather
+            # than a refusal: restore the right branch and the bot catches up by itself.
             head = self._current_branch()
             if head != self._branch:
                 raise InvariantViolation(
@@ -158,10 +160,11 @@ class VaultGit:
                 )
 
     def commit_paths(self, rel_paths: list[str], message: str) -> str:
-        """Коммитит только перечисленные пути.
+        """Commits only the listed paths.
 
-        Pathspec стоит и у diff, и у commit: без него `git commit` забрал бы весь
-        индекс, включая то, что владелец мог застейджить в этом же клоне.
+        The pathspec is passed to both diff and commit: without it `git commit` would
+        take the whole index, including anything the owner may have staged in this
+        same clone.
         """
         with self._lock:
             if not rel_paths:
@@ -184,7 +187,7 @@ class VaultGit:
                 *rel_paths,
             )
             if commit.returncode != 0:
-                # Иначе пути остались бы в индексе и уехали в следующий коммит.
+                # Otherwise the paths would stay in the index and go out with the next commit.
                 self._run("reset", "-q", "--", *rel_paths)
                 raise GitError(
                     f"commit не прошёл: {commit.stderr.strip() or commit.stdout.strip()}"

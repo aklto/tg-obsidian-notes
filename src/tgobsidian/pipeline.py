@@ -1,48 +1,51 @@
-"""Машина состояний: сообщение идёт от «получено» до «закоммичено».
+"""State machine: a message goes from "received" to "committed".
 
-Не знает ничего про Telegram: на входе идентификаторы и текст, на выходе ``Result``.
+Knows nothing about Telegram: it takes identifiers and text and returns a ``Result``.
 
     RECEIVED -> TRANSCRIBED -> ENRICHED -> NOTED -> COMMITTED
                                               \\-> FAILED
 
-Текстовое сообщение из RECEIVED сразу переходит в NOTED. Голосовое сначала
-распознаётся: удачный результат фиксируется в TRANSCRIBED до записи файла, поэтому
-повторный ``drive`` не платит за распознавание второй раз. Сбой провайдера оставляет
-сообщение в RECEIVED с пустым ``transcript``, и проход восстановления повторяет
-попытку; после ``ASR_MAX_ATTEMPTS`` неудач в TRANSCRIBED пишется пустая строка, то
-есть заметка с ``asr_failed: true``. Сообщение не теряется ни в одном из вариантов.
-Запись сохраняется в момент приёма, раньше всего остального, в каталог вне vault:
-в репозиторий заметок она не попадает ни при успехе, ни при сбое.
-Обогащение встаёт между распознаванием и записью: одна попытка на сообщение,
-ответ модели сохраняется в Store и переиспользуется повтором.
+A text message goes straight from RECEIVED to NOTED. A voice message is transcribed
+first: a successful result is recorded in TRANSCRIBED before the file is written, so
+a repeated ``drive`` does not pay for transcription a second time. A provider failure
+leaves the message in RECEIVED with an empty ``transcript``, and the recovery pass
+retries; after ``ASR_MAX_ATTEMPTS`` failures an empty string is written to TRANSCRIBED,
+which means a note with ``asr_failed: true``. In neither case is the message lost.
+The recording is saved at intake, before anything else, to a directory outside the
+vault: it never reaches the notes repository, whether transcription succeeds or fails.
+Enrichment sits between transcription and writing: one attempt per message, and the
+model's response is saved in the Store and reused by a retry.
 
-Каждый переход записывается в Store до начала следующего шага, поэтому процесс,
-убитый в любой точке, на старте берёт ``Store.pending()`` и продолжает с последнего
-достигнутого состояния. Окна между шагами устроены так:
+Every transition is written to the Store before the next step begins, so a process
+killed at any point picks up ``Store.pending()`` on start and continues from the last
+state it reached. The windows between steps are handled as follows:
 
-* до записи файла — состояние прежнее, повтор просто пишет заметку;
-* файл записан, NOTED ещё нет — повтор находит свою заметку по ``tg_chat_id`` и
-  ``tg_message_id`` во frontmatter и усыновляет её, второй файл не появляется;
-* NOTED, коммита нет — повтор коммитит тот же файл;
-* коммит сделан, пуша нет — ``commit_paths`` ничего не находит в индексе и возвращает
-  текущий SHA, повторяется только пуш;
-* пуш прошёл, COMMITTED ещё нет — то же самое, пуш без изменений.
+* before the file is written — the state is unchanged, and a retry simply writes the note;
+* the file is written but NOTED is not set yet — a retry finds its own note by
+  ``tg_chat_id`` and ``tg_message_id`` in the frontmatter and adopts it, so no second
+  file appears;
+* NOTED, no commit yet — a retry commits the same file;
+* the commit is made but not pushed — ``commit_paths`` finds nothing in the index and
+  returns the current SHA, so only the push is repeated;
+* the push went through but COMMITTED is not set yet — the same, a push with no changes.
 
-COMMITTED ставится только после того, как коммит и пуш вернулись без ошибки, а они
-невозможны без существующего файла. Заметка, пропавшая с диска в состоянии NOTED,
-переводит сообщение в FAILED: молча писать её заново значило бы рисковать дублем.
+COMMITTED is set only after the commit and the push have returned without error, and
+they are impossible without an existing file. A note that vanished from disk in the
+NOTED state moves the message to FAILED: silently writing it again would risk a
+duplicate.
 
-Расхождение истории (``InvariantViolation``) останавливает конвейер: пуши в этом
-процессе прекращаются, а сообщение остаётся в NOTED с записанной ошибкой. FAILED было
-бы разрушительно: он не входит в ``pending()``, и после разбора расхождения человеком
-заметка никогда бы не доехала. Так после устранения расхождения ``resume_all`` (он
-сбрасывает остановку, перезапуск не нужен) коммитит её без особой обработки.
-Любая другая ошибка git, включая ``PushFailed``, поправима: сообщение остаётся в
-NOTED, счётчик попыток растёт.
+A history divergence (``InvariantViolation``) halts the pipeline: pushes in this
+process stop, and the message stays in NOTED with the error recorded. FAILED would be
+destructive: it is not part of ``pending()``, and after a human resolved the divergence
+the note would never be delivered. This way, once the divergence is fixed,
+``resume_all`` (it clears the halt, so no restart is needed) commits it with no special
+handling. Any other git error, ``PushFailed`` included, is recoverable: the message
+stays in NOTED and the attempt counter grows.
 
-Параллельный ``drive`` одного сообщения исключён устройством Store: соединение sqlite
-привязано к потоку, а бот работает в одном процессе. Дубль заметки от повторного вызова
-после сбоя исключает усыновление, а не замок.
+Concurrent ``drive`` of the same message is ruled out by the design of the Store: the
+sqlite connection is bound to a thread, and the bot runs in a single process. A
+duplicate note from a repeated call after a failure is prevented by adoption, not by a
+lock.
 """
 
 from __future__ import annotations
@@ -82,117 +85,120 @@ _LINK_LINE = re.compile(r"^- \[\[(.+?)\]\]$", re.MULTILINE)
 _AUDIO_SUFFIXES = frozenset(
     {".ogg", ".oga", ".opus", ".mp3", ".m4a", ".wav", ".flac", ".aac", ".webm"}
 )
-# Незнакомое расширение не переписывается в .ogg: имя не должно врать о содержимом.
+# An unfamiliar extension is not renamed to .ogg: a name must not lie about the contents.
 _NEUTRAL_SUFFIX = ".bin"
-# Язык подсказывается движку и записывается в заметку одним значением: Transcript.lang
-# при подсказке повторяет её, а без подсказки равен "auto", что во frontmatter не годится.
+# The language is given to the engine as a hint and written to the note as a single
+# value: Transcript.lang repeats the hint when one is given, but equals "auto" without
+# one, which is not acceptable in frontmatter.
 _NOTE_LANG = "ru"
-# Допуск плоский и не растёт с длиной записи. Он покрывает ровно то, что
-# исправляет: округление длительности в контейнере и в данных Telegram — это
-# абсолютные одна-две секунды, а не процент. Пропорциональная часть разрешала бы
-# на сорокаминутной диктовке терять до 48 секунд речи, и заметка при этом
-# читалась бы как целая. Ложный отказ стоит дёшево: он громкий, запись сохранена.
+# The tolerance is flat and does not grow with the length of the recording. It covers
+# exactly what it is meant to fix: rounding of the duration in the container and in
+# Telegram's data, which is an absolute one or two seconds, not a percentage. A
+# proportional part would let a forty-minute dictation lose up to 48 seconds of speech
+# while the note still read as complete. A false rejection is cheap: it is loud, and
+# the recording is kept.
 _DURATION_TOLERANCE_S = 3.0
 
 
-# Сколько неудач подряд по одному сообщению проходит молча, прежде чем владельцу
-# уходит отдельное уведомление. Проход восстановления идёт раз в минуту, поэтому
-# 10 — это около десяти минут непрерывного отказа: мигнувшая сеть столько не живёт,
-# а отозванный ключ или переименованный репозиторий обнаружатся в то же утро.
+# How many consecutive failures of one message pass silently before the owner gets a
+# separate notification. The recovery pass runs once a minute, so 10 is about ten
+# minutes of continuous failure: a network blip does not last that long, while a
+# revoked key or a renamed repository will be noticed the same morning.
 FAILURE_ALERT_AFTER = 10
 
-# Сколько раз распознавание повторяется, прежде чем заметка пишется без расшифровки.
-# Проход восстановления идёт раз в минуту, поэтому пять попыток — это пять минут
-# терпения к 429, 5xx и мигнувшей сети (а с учётом повторов внутри SDK — до пятнадцати
-# запросов). Дальше ждать бессмысленно: владелец получает заметку с сохранённой
-# записью и честный ответ, а не тишину.
+# How many times transcription is retried before the note is written without a
+# transcript. The recovery pass runs once a minute, so five attempts is five minutes
+# of patience with 429s, 5xx errors and a flaky network (up to fifteen requests once
+# the SDK's own retries are counted). Waiting longer is pointless: the owner gets a
+# note with the recording preserved and an honest reply, not silence.
 ASR_MAX_ATTEMPTS = 5
 
-# Минимум свободного места, при котором запись заметки вообще начинается (раздел 9
-# спецификации). Сама заметка — единицы килобайт, но на той же карте лежат объекты
-# git, WAL базы, journald и промежуточный wav на десятки мегабайт, поэтому порог
-# берётся с запасом на одно голосовое целиком. 200 МБ — это полпроцента свободного
-# места на целевой карте, то есть он срабатывает, только когда она действительно
-# кончилась, и никогда в нормальной работе.
+# Minimum free space at which writing a note begins at all (section 9 of the spec).
+# The note itself is a few kilobytes, but the same card also holds git objects, the
+# database WAL, journald and an intermediate wav of tens of megabytes, so the threshold
+# leaves room for one whole voice message. 200 MB is half a percent of the free space
+# on the target card, so it triggers only when the card has genuinely run out, and
+# never in normal operation.
 MIN_FREE_BYTES = 200 * 1024 * 1024
 
 
-# Символы, которые Obsidian называет ломающими ссылку ("# | ^ : %% [[ ]]"), плюс
-# разделители путей, плюс те, что сама Obsidian не допускает в именах файлов
-# ("? * " < >"). Имя концепта становится И текстом вики-ссылки, И именем файла.
-# Следствие, которое надо знать: "C#" тоже отбрасывается. Это верно, а не досадно —
-# [[C#]] в Obsidian означает ссылку на заголовок, то есть была бы битой ссылкой.
+# Characters Obsidian calls link-breaking ("# | ^ : %% [[ ]]"), plus path separators,
+# plus those Obsidian itself does not allow in file names ("? * " < >"). The concept
+# name becomes BOTH the wiki-link text AND the file name. A consequence worth knowing:
+# "C#" is dropped too. That is correct, not unfortunate: [[C#]] in Obsidian means a
+# link to a heading, so it would be a broken link.
 _CONCEPT_EXPLICIT = frozenset('[]/\\#|^:?*"<>')
 _OBSIDIAN_COMMENT = "%%"
 
 
 def _unprintable_char(ch: str) -> bool:
-    """Управляющий, форматирующий, суррогат, неназначенный или нестандартный пробел.
+    """Control, format, surrogate, unassigned or non-standard whitespace character.
 
-    Категория C* — управляющие, форматирующие, суррогаты, неназначенные, приватные.
-    Z* кроме обычного пробела — прочие пробелы и разделители строк и абзацев.
+    Category C*: control, format, surrogates, unassigned, private use.
+    Z* except the ordinary space: other spaces and line and paragraph separators.
 
-    Проверка по категориям, а не перечислением кодпоинтов: перечисление уже дважды
-    оказалось неполным. Главный случай — одиночный суррогат. json.loads его
-    принимает, а write_text бросает на нём UnicodeEncodeError, и это ValueError, а
-    НЕ OSError: ни один except в конвейере его не ловит, сообщение выходит в широкий
-    перехват resume_all и повторяется вечно без уведомления владельца. Второй
-    случай — невидимые символы: нулевой пробел внутри "Redis" даёт файл,
-    неотличимый на глаз от настоящего, то есть две заметки об одном и том же.
+    The check goes by category rather than by listing code points: a list has already
+    turned out incomplete twice. The main case is a lone surrogate. json.loads accepts
+    it, but write_text raises UnicodeEncodeError on it, and that is a ValueError, NOT an
+    OSError: no except in the pipeline catches it, so the message escapes into the broad
+    catch in resume_all and is retried forever without notifying the owner. The second
+    case is invisible characters: a zero-width space inside "Redis" yields a file that
+    looks identical to the real one, i.e. two notes about the same thing.
     """
     category = unicodedata.category(ch)
     return category.startswith("C") or (category.startswith("Z") and ch != " ")
 
 
 def _unsafe_char(ch: str) -> bool:
-    """То же плюс символы, недопустимые в имени файла и в тексте вики-ссылки.
+    """Same, plus characters not allowed in a file name or in wiki-link text.
 
-    Разделение не косметическое: заголовок живёт в теле заметки, и «Что такое
-    Redis?» в нём законен, а имя концепта становится И именем файла, И текстом
-    ссылки, поэтому для него набор строже.
+    The split is not cosmetic: a title lives in the note body, where "What is Redis?"
+    is legitimate, while a concept name becomes BOTH the file name AND the link text,
+    so its set is stricter.
     """
     return ch in _CONCEPT_EXPLICIT or _unprintable_char(ch)
 
 
-# Границы выбраны на глаз, а не измерением, и это безопасно: заголовок не участвует в
-# имени файла, поэтому ошибка здесь косметическая. 3 отсекает «ок» и «да»; 80 — предел,
-# при котором заголовок ещё читается одной строкой в списке файлов Obsidian.
+# The bounds are chosen by eye, not by measurement, and that is safe: the title takes
+# no part in the file name, so a mistake here is cosmetic. 3 cuts off "ok" and "yes";
+# 80 is the limit at which a title still reads as one line in Obsidian's file list.
 _TITLE_MIN = 3
 _TITLE_MAX = 80
 
-# Больше пятидесяти имён в промпте — это уже десятки тысяч токенов на вызов, и
-# модель начинает выбирать хуже, а не лучше.
+# More than fifty names in the prompt is already tens of thousands of tokens per call,
+# and the model starts choosing worse, not better.
 _CANDIDATE_LIMIT = 50
 
-# Имя заметки бота начинается с даты, и при сортировке по заголовку даты идут раньше
-# любой буквы. Без этого признака содержательные заметки владельца вытесняются из
-# шортлиста за пару дней работы.
-# Заметки бота названы датой, и в шортлисте модели даты не должны вытеснять
-# содержательные заголовки. Признак шире имени бота: ежедневные заметки Obsidian
-# («2026-10-01») и всё, что начинается не с буквы, сортируется раньше букв и даёт
-# тот же эффект, поэтому в хвост уходит любой такой заголовок.
-# Метка сбоя обогащения живёт в самой колонке enrichment, а не выводится из её
-# пустоты: пустота не отличает «пробовали и не вышло» от «не пробовали вовсе».
+# A bot note's name starts with a date, and when sorted by title, dates come before any
+# letter. Without this check, the owner's substantive notes get pushed out of the
+# shortlist within a couple of days of use.
+# Bot notes are named by date, and in the model's shortlist dates must not push out
+# substantive titles. The check is wider than the bot's naming: Obsidian daily notes
+# ("2026-10-01") and anything that does not start with a letter sort before letters and
+# have the same effect, so any such title goes to the tail.
+# The enrichment failure mark lives in the enrichment column itself rather than being
+# derived from its emptiness: emptiness cannot tell "tried and failed" from "never
+# tried".
 _ENRICH_FAILED_MARK = '{"failed": true}'
 
 
 def _low_priority_title(title: str) -> bool:
-    """Заголовок, который не должен занимать место содержательных в шортлисте."""
+    """A title that should not take a shortlist slot away from substantive ones."""
     head = title.lstrip()
     return not head[:1].isalpha()
 
 
-# Концептов со временем становится много, а в промпт они уезжают целиком. Срез нужен
-# такой же, как у кандидатов.
+# Concepts accumulate over time, and they go into the prompt in full. The cut needs to
+# be the same as for candidates.
 _CONCEPT_LIMIT = 50
 
 
 class _DiskFullError(Exception):
-    """Места действительно нет — в отличие от сбоя самой проверки.
+    """There genuinely is no space, as opposed to a failure of the check itself.
 
-    Нарочно не наследник ``OSError``: разница между «карта кончилась» и «каталог
-    на миг недоступен» здесь определяет, станет ли сообщение необратимо
-    отказанным или просто отложенным.
+    Deliberately not a subclass of ``OSError``: the difference between "the card ran
+    out" and "the directory was briefly unavailable" decides here whether a message
+    becomes irreversibly rejected or merely deferred.
     """
 
 
@@ -204,24 +210,24 @@ class Result:
     error: str | None = None
     halted: bool = False
     asr_failed: bool = False
-    # Обогащение испробовано и не удалось: заметка создана с детерминированными
-    # заголовком и связями. Отдельный флаг, потому что иначе отличить это от
-    # «модель не нашла связей» нельзя — last_error обнуляется переходом в NOTED.
+    # Enrichment was attempted and failed: the note is created with a deterministic
+    # title and links. A separate flag, because otherwise this cannot be told apart from
+    # "the model found no links" — last_error is cleared by the transition to NOTED.
     enrich_failed: bool = False
-    # Распознавание не удалось, но попытки не исчерпаны: заметки ещё нет и ответ
-    # обязан говорить «отложена», а не «не удалась».
+    # Transcription failed but attempts are not exhausted: there is no note yet, and the
+    # reply must say "deferred", not "failed".
     asr_deferred: bool = False
-    # Места на диске не хватило: отдельный флаг, потому что ответ здесь особый, а
-    # причина — внешняя и до вмешательства владельца не изменится.
+    # Not enough disk space: a separate flag, because the reply is special here and the
+    # cause is external and will not change until the owner intervenes.
     disk_full: bool = False
     chat_id: int = 0
     message_id: int = 0
     attempts: int = 0
-    # Git недоступен для этого сообщения, значит недоступен и для остальных:
-    # проход восстановления на этом месте прерывается.
+    # Git is unavailable for this message, so it is unavailable for the rest too: the
+    # recovery pass breaks off at this point.
     git_failed: bool = False
-    # Владельцу пора сказать, что сообщение застряло. Выставляется ровно один раз
-    # на сообщение, поэтому уведомление не может пойти по кругу.
+    # It is time to tell the owner the message is stuck. Set exactly once per message,
+    # so the notification cannot go around in circles.
     needs_alert: bool = False
 
 
@@ -230,13 +236,13 @@ def _asr_failed(msg: Message) -> bool:
 
 
 def _needs_alert(msg: Message) -> bool:
-    """Ровно на K-й неудаче подряд, и только на ней.
+    """Exactly on the K-th consecutive failure, and only on it.
 
-    Строгое равенство, а не «>=»: счётчик растёт на единицу за проход, поэтому
-    уведомление уходит один раз и не превращается в поток сообщений каждую минуту.
+    Strict equality, not ">=": the counter grows by one per pass, so the notification
+    goes out once and does not turn into a stream of messages every minute.
 
-    FAILED уведомляет всегда: это терминальное состояние, оно не входит в
-    ``pending()``, значит сообщение сюда попадает ровно один раз и зацикливания нет.
+    FAILED always notifies: it is a terminal state, not part of ``pending()``, so a
+    message gets here exactly once and there is no looping.
     """
     if msg.state is State.FAILED:
         return True
@@ -269,21 +275,21 @@ class Pipeline:
         *,
         forwarded_from: str | None = None,
     ) -> bool:
-        """False — сообщение уже принято ранее, повторной заметки не будет."""
+        """False — the message was already accepted earlier; no repeat note will be made."""
         return self._store.add_message(
             chat_id, message_id, transcript=text, forwarded_from=forwarded_from
         )
 
     def submit_voice(self, chat_id: int, message_id: int, ogg_path: Path) -> bool:
-        """Сохраняет запись вне vault и ставит сообщение в очередь.
+        """Saves the recording outside the vault and queues the message.
 
-        Копия делается раньше всего прочего и через временное имя: оборванное
-        копирование не должно остаться файлом, который повторный приём примет за целый.
-        Порядок обязателен: строка в базе появляется только после того, как запись
-        лежит на диске, поэтому бот не может подтвердить голосовое, которого у него нет.
+        The copy is made before anything else and via a temporary name: an interrupted
+        copy must not remain as a file that a repeated intake would take for a whole one.
+        The order is mandatory: the database row appears only after the recording is on
+        disk, so the bot cannot acknowledge a voice message it does not have.
 
-        В базе хранится имя файла, а не путь: каталог записей задаётся настройкой
-        и может переехать, а привязка к сообщению от этого не зависит.
+        The database stores the file name, not the path: the recordings directory is set
+        by a setting and may move, and the binding to the message does not depend on it.
         """
         directory = self._cfg.audio_path
         directory.mkdir(parents=True, exist_ok=True)
@@ -298,29 +304,29 @@ class Pipeline:
         return self._store.add_message(chat_id, message_id, audio_path=target.name)
 
     def duration_matches(self, path: Path, declared_s: float) -> bool:
-        """Совпадает ли длина скачанного файла с заявленной Telegram.
+        """Whether the length of the downloaded file matches the one Telegram declared.
 
-        Оборванная загрузка выглядит как короткое целое аудио, и слой подготовки
-        аудио её не видит: источник и результат конвертации сходятся. Заявленная
-        длительность — единственный независимый источник. Допуск — плоские три
-        секунды независимо от длины; расхождение в любую сторону считается
-        несовпадением. AudioError (файл не читается) не глотается.
+        A truncated download looks like a short, complete audio file, and the audio
+        preparation layer does not see it: the source and the conversion result agree.
+        The declared duration is the only independent source. The tolerance is a flat
+        three seconds regardless of length; a discrepancy in either direction counts as
+        a mismatch. AudioError (the file is unreadable) is not swallowed.
         """
         actual = probe_duration(path)
         return abs(actual - declared_s) <= _DURATION_TOLERANCE_S
 
     def resume_all(self) -> list[Result]:
-        """Периодический проход. Останов сбрасывается: расхождение мог разобрать человек.
+        """Periodic pass. The halt is cleared: a human may have resolved the divergence.
 
-        Если оно на месте, первое же сообщение снова поднимет ``_halted``, и git не
-        будут дёргать на каждое следующее.
+        If it is still there, the very first message raises ``_halted`` again, and git
+        will not be bothered for every subsequent one.
 
-        Недоступный git — это свойство сети, а не сообщения: первая же ошибка git
-        прекращает проход. Иначе каждое из N ожидающих сообщений платит свои 15–180 с
-        (SSH-таймаут, fetch, merge-base, merge), и двадцать заметок блокируют поток
-        цикла событий на полчаса — бот выглядит мёртвым. Следующий тик повторит.
-        Исключение, не связанное с git, одного сообщения не мешает остальным:
-        отравленное сообщение не должно морить очередь голодом.
+        Unavailable git is a property of the network, not of the message: the first git
+        error ends the pass. Otherwise each of N pending messages pays its own 15–180 s
+        (SSH timeout, fetch, merge-base, merge), and twenty notes block the event loop
+        thread for half an hour — the bot looks dead. The next tick will retry.
+        An exception unrelated to git does not stop the other messages: a poisoned
+        message must not starve the queue.
         """
         self._halted = False
         results: list[Result] = []
@@ -347,10 +353,10 @@ class Pipeline:
         return results
 
     def obsidian_uri(self, note_rel: str) -> str:
-        """Ссылка открывается на маке, поэтому имя vault берётся из настройки.
+        """The link opens on the Mac, so the vault name comes from the settings.
 
-        Каталог клона на Pi может называться иначе, чем папка vault у владельца,
-        и тогда ссылка молча не открывала бы ничего.
+        The clone directory on the Pi may be named differently from the owner's vault
+        folder, and then the link would silently open nothing.
         """
         vault = quote(self._cfg.obsidian_vault_name, safe="")
         file_ = quote(note_rel, safe="")
@@ -374,8 +380,9 @@ class Pipeline:
         if msg.state is State.RECEIVED and msg.audio_path and msg.transcript is None:
             msg = self._transcribe(msg)
             if msg.transcript is None:
-                # Распознавание отложено: заметка пишется только когда итог известен,
-                # иначе она уехала бы в репозиторий без расшифровки и уже не ожила бы.
+                # Transcription is deferred: the note is written only once the outcome
+                # is known, otherwise it would go to the repository without a transcript
+                # and never come back to life.
                 return Result(
                     note_rel=None,
                     state=msg.state,
@@ -389,19 +396,19 @@ class Pipeline:
 
         links: tuple[str, ...] = ()
         concept_paths: tuple[str, ...] = ()
-        # Инициализация здесь, рядом с остальными: сообщение в COMMITTED или FAILED
-        # не заходит ни в одну из ветвей ниже, а в итоговый Result попадает.
+        # Initialised here with the rest: a message in COMMITTED or FAILED enters none of
+        # the branches below, yet still ends up in the final Result.
         enrich_failed = False
         if msg.state in (State.RECEIVED, State.TRANSCRIBED, State.ENRICHED):
             if not msg.transcript and not msg.audio_path:
                 return self._fail(msg, "нет транскрипта")
             try:
-                # Внутри try: сбой чтения vault при сборке кандидатов — это OSError,
-                # и он должен откладывать сообщение, а не ронять проход.
+                # Inside the try: a vault read failure while assembling candidates is an
+                # OSError, and it should defer the message, not crash the pass.
                 msg = self._enrich(msg)
-                # Признак запоминается сразу: после _write состояние уже NOTED, а
-                # last_error обнулён, и отличить «модель не ответила» от «модель не
-                # нашла связей» будет нечем.
+                # The flag is remembered right away: after _write the state is already
+                # NOTED and last_error is cleared, and there would be no way to tell "the
+                # model did not respond" from "the model found no links".
                 enrich_failed = msg.enrichment == _ENRICH_FAILED_MARK
                 msg, links, concept_paths = self._write(msg)
             except _DiskFullError as exc:
@@ -412,12 +419,13 @@ class Pipeline:
                 )
         elif msg.state is State.NOTED:
             links = self._links_in(msg.note_path)
-            # Файл концепта мог быть записан на прошлом проходе, который не дошёл до
-            # коммита: один сбой fetch, и без этой строки файл останется вне git
-            # навсегда, потому что следующее упоминание увидит target.exists().
+            # The concept file may have been written on a previous pass that never got to
+            # the commit: one failed fetch, and without this line the file stays outside
+            # git forever, because the next mention will see target.exists().
             concept_paths = self._own_concept_paths(msg)
-            # Признак читается из колонки и здесь: иначе при отказе и модели, и
-            # git владелец не узнаёт о сбое ни из первого ответа, ни из второго.
+            # The flag is read from the column here too: otherwise, if both the model and
+            # git fail, the owner learns of the failure from neither the first reply nor
+            # the second.
             enrich_failed = msg.enrichment == _ENRICH_FAILED_MARK
 
         git_failed = False
@@ -440,21 +448,22 @@ class Pipeline:
         )
 
     def _enrich_inputs(self, transcript: str) -> tuple[list[str], list[str]]:
-        """Кандидаты для модели и известные концепты.
+        """Candidates for the model and known concepts.
 
-        Настоящего отбора по смыслу здесь нет: сначала дословные совпадения, затем
-        остальные имена. Порядок внутри остатка не алфавитный, а «сначала названное
-        человеком»: имя заметки бота начинается с даты, и алфавит вытеснял бы из
-        шортлиста именно то, ради чего фаза 3 существует.
+        There is no real selection by meaning here: verbatim matches first, then the
+        remaining names. The order within the remainder is not alphabetical but "named
+        by a human first": a bot note's name starts with a date, and the alphabet would
+        push out of the shortlist exactly what phase 3 exists for.
 
-        Дальше лимита список обрезается, и на объёме больше пятидесяти заметок обрезка
-        произвольна: часть кандидатов модель просто не увидит. Полноценный отбор по
-        смыслу (эмбеддинги) — отдельная фаза, здесь его нет. Не считать решённым.
+        The list is cut at the limit, and with more than fifty notes the cut is
+        arbitrary: the model simply will not see some of the candidates. Proper
+        selection by meaning (embeddings) is a separate phase and is absent here. Do not
+        treat this as solved.
 
-        Алиасы отдаются наравне с заголовками: у заметки бота заголовок — транслитный
-        слаг, а алиас несёт человеческое название, и без него модель не понимает, о
-        чём заметка. Ответ с алиасом резолвится правильно, потому что validate_links
-        приводит алиас к заголовку заметки.
+        Aliases are offered on a par with titles: a bot note's title is a transliterated
+        slug while the alias carries the human name, and without it the model cannot
+        tell what the note is about. A response with an alias resolves correctly,
+        because validate_links maps the alias to the note's title.
         """
         self._index.rebuild()
         candidates: list[str] = []
@@ -477,36 +486,38 @@ class Pipeline:
         return candidates, self._store.concept_names(limit=_CONCEPT_LIMIT)
 
     def _enrich(self, msg: Message) -> Message:
-        """Одна попытка. ENRICHED значит «пробовали», а не «удалось».
+        """One attempt. ENRICHED means "tried", not "succeeded".
 
-        Ловится Exception, а не только EnrichError, и это не лень. Любое исключение,
-        вышедшее отсюда, покидает drive: сообщение остаётся без заметки, attempts не
-        растёт, порог уведомления не срабатывает, а resume_all гасит исключение и
-        зовёт платную модель заново каждую минуту. То есть узкий except превращал
-        сбой в бесконечный платный цикл. Цена широкого: ошибка в нашем коде выглядит
-        как отказ провайдера, поэтому пишется exc_info.
+        Exception is caught, not just EnrichError, and this is not laziness. Any
+        exception that escapes from here leaves drive: the message stays without a note,
+        attempts does not grow, the notification threshold is not reached, and
+        resume_all swallows the exception and calls the paid model again every minute.
+        That is, a narrow except turned a failure into an endless paid loop. The price
+        of the broad one: a bug in our code looks like a provider refusal, which is why
+        exc_info is logged.
 
-        Сохранённый JSON переиспользуется, поэтому заголовок и связи у заметки
-        одинаковы у всех попыток: иначе повтор после падения дал бы другое имя файла
-        и вторую заметку вместо подхвата первой.
+        The saved JSON is reused, so the title and links of a note are the same across
+        all attempts: otherwise a retry after a crash would produce a different file
+        name and a second note instead of picking up the first.
 
-        Остаточный риск, который здесь не закрыт: если упадут обе записи состояния —
-        например база заблокирована или диск полон, — исключение выйдет наружу и
-        модель будет вызвана ещё раз на следующем проходе. Закрывать это здесь
-        нечем: при сбое самой базы встанет весь конвейер, а не одно сообщение.
+        A residual risk that is not closed here: if both state writes fail — for
+        example the database is locked or the disk is full — the exception escapes and
+        the model will be called once more on the next pass. There is nothing to close
+        this with here: if the database itself fails, the whole pipeline stops, not one
+        message.
         """
         if self._enricher is None or msg.state is State.ENRICHED:
             return msg
         transcript = (msg.transcript or "").strip()
         if not transcript:
-            # Нечего обогащать: пустой или пробельный транскрипт — это сбой
-            # распознавания, и вызов модели стоил бы денег ради пустого ответа.
+            # Nothing to enrich: an empty or whitespace transcript is a transcription
+            # failure, and calling the model would cost money for an empty reply.
             return msg
-        # Сборка входа — ВНЕ try, и это важно в обе стороны. Её OSError должен
-        # откладывать сообщение (drive его ловит), иначе мигнувший диск стоил бы
-        # заметке обогащения навсегда. И наоборот: внутри try остаётся только то,
-        # после чего повторный платный вызов недопустим, поэтому OSError из самого
-        # вызова модели больше не пробрасывается — запрос уже оплачен.
+        # Input assembly is OUTSIDE the try, and that matters in both directions. Its
+        # OSError must defer the message (drive catches it), otherwise a blip in the disk
+        # would cost the note its enrichment forever. And conversely: only what makes a
+        # second paid call unacceptable stays inside the try, so an OSError from the
+        # model call itself is no longer propagated — the request is already paid for.
         candidates, concepts = self._enrich_inputs(transcript)
         try:
             result = self._enricher.enrich(transcript, candidates, concepts)
@@ -519,11 +530,11 @@ class Pipeline:
                 ensure_ascii=False,
             )
         except Exception as exc:
-            # Уровень зависит от того, чей это сбой. EnrichError — отказ провайдера,
-            # дело житейское. Всё остальное пришло из нашего кода или из реализации
-            # Enricher — и будет повторяться на каждом сообщении, а в
-            # Result не попадёт, потому что _write обнулит last_error. Для такого
-            # WARNING мало: ERROR виден в `journalctl -p err` и в grep по журналу.
+            # The level depends on whose failure it is. EnrichError is a provider
+            # refusal, a fact of life. Everything else came from our code or from the
+            # Enricher implementation — and will repeat on every message, and will not
+            # reach Result, because _write clears last_error. WARNING is too little for
+            # that: ERROR is visible in `journalctl -p err` and in a grep of the journal.
             level = logging.WARNING if isinstance(exc, EnrichError) else logging.ERROR
             log.log(
                 level,
@@ -533,19 +544,19 @@ class Pipeline:
                 type(exc).__name__,
                 exc_info=True,
             )
-            # В last_error только тип: текст ошибки SDK может содержать фрагмент
-            # ключа, а в базе редактирования нет — в журнале его вырезает
-            # _RedactingFormatter, здесь такой защиты не будет.
+            # Only the type goes into last_error: an SDK error's text may contain a
+            # fragment of the key, and the database has no redaction — in the log it is
+            # cut out by _RedactingFormatter, but there is no such protection here.
             self._store.set_state(
                 msg.chat_id,
                 msg.message_id,
                 State.ENRICHED,
                 last_error=f"обогащение не удалось: {type(exc).__name__}",
-                # Метка, а не пустота: last_error обнуляется переходом в NOTED, и
-                # без метки признак терялся на втором проходе. При одновременном
-                # отказе сети — самый вероятный случай на Pi, когда пропадает и
-                # OpenAI, и git — владелец не узнавал о сбое ни из первого ответа,
-                # ни из второго.
+                # A mark, not emptiness: last_error is cleared by the transition to
+                # NOTED, and without the mark the flag was lost on the second pass. When
+                # the network fails at once — the most likely case on the Pi, when both
+                # OpenAI and git drop out — the owner learned of the failure from
+                # neither the first reply nor the second.
                 enrichment=_ENRICH_FAILED_MARK,
             )
             return self._reload(msg)
@@ -556,15 +567,15 @@ class Pipeline:
                 State.ENRICHED,
                 enrichment=payload,
                 last_error=None,
-                # attempts обнуляется на удачном шаге, как и на остальных: иначе
-                # неудачи подготовки входа суммировались бы с неудачами записи и
-                # порог уведомления срабатывал бы раньше времени.
+                # attempts is reset on a successful step, as on the others: otherwise
+                # failures of input preparation would add up with write failures and
+                # the notification threshold would fire too early.
                 attempts=0,
             )
         except Exception as exc:
-            # Пометить «пробовали» обязательно даже так, иначе модель будет
-            # вызываться заново каждую минуту. Без payload эта запись не может
-            # упасть по той же причине.
+            # Marking "tried" is mandatory even so, otherwise the model will be called
+            # again every minute. Without the payload this write cannot fail for the
+            # same reason.
             log.warning(
                 "ответ модели для сообщения (%s, %s) не сохранён: %s",
                 msg.chat_id,
@@ -581,17 +592,18 @@ class Pipeline:
         return self._reload(msg)
 
     def _transcribe(self, msg: Message) -> Message:
-        """Одна попытка распознавания; итог фиксируется в Store до следующего шага.
+        """One transcription attempt; the outcome goes into the Store before the next step.
 
-        Сбой провайдера не хоронит расшифровку: состояние остаётся RECEIVED,
-        ``transcript`` — NULL, и проход восстановления вернётся через минуту.
-        Только после ``ASR_MAX_ATTEMPTS`` неудач пишется пустой транскрипт, то есть
-        заметка с ``asr_failed: true``. Два отказа повторять бессмысленно и они
-        терминальны сразу: ненастроенный движок не починится до перезапуска, а
-        нечитаемая запись на следующей попытке даст те же байты и тот же AudioError.
+        A provider failure does not bury the transcript: the state stays RECEIVED,
+        ``transcript`` stays NULL, and the recovery pass returns in a minute. Only after
+        ``ASR_MAX_ATTEMPTS`` failures is an empty transcript written, i.e. a note with
+        ``asr_failed: true``. Two refusals are pointless to retry and are terminal at
+        once: an unconfigured engine will not fix itself before a restart, and an
+        unreadable recording will give the same bytes and the same AudioError on the
+        next attempt.
 
-        Ловятся только AsrError и AudioError. Остальное — ошибка в коде, и скрывать её
-        значило бы выдать баг за «сбой распознавания».
+        Only AsrError and AudioError are caught. Anything else is a bug in the code, and
+        hiding it would pass a bug off as a "transcription failure".
         """
         rel = msg.audio_path
         if rel is None:
@@ -639,8 +651,8 @@ class Pipeline:
     def _asr_gave_up(
         self, msg: Message, reason: str, *, attempts: int | None = None
     ) -> Message:
-        """Пустой транскрипт — решение, а не отсутствие результата: заметка пойдёт
-        с ``asr_failed: true``, и повторять распознавание больше не нужно."""
+        """An empty transcript is a decision, not a missing result: the note goes out
+        with ``asr_failed: true``, and transcription need not be retried."""
         log.warning(
             "распознавание (%s, %s) окончательно не удалось: %s",
             msg.chat_id,
@@ -658,11 +670,11 @@ class Pipeline:
         return self._reload(msg)
 
     def _fail(self, msg: Message, reason: str, *, disk_full: bool = False) -> Result:
-        """Терминальное состояние: FAILED не входит в ``pending()``.
+        """Terminal state: FAILED is not part of ``pending()``.
 
-        Поэтому оно обязано быть громким — в журнале ошибкой, владельцу отдельным
-        уведомлением. Иначе сообщение попадает в единственное состояние, из которого
-        оно не двигается и о котором никто не узнаёт.
+        So it has to be loud — an error in the log, a separate notification to the
+        owner. Otherwise the message lands in the one state it never leaves and that
+        nobody hears about.
         """
         log.error(
             "сообщение (%s, %s) переведено в failed: %s", msg.chat_id, msg.message_id, reason
@@ -706,15 +718,15 @@ class Pipeline:
         )
 
     def _check_space(self) -> None:
-        """Поднимает ``_DiskFullError``, если писать некуда.
+        """Raises ``_DiskFullError`` if there is nowhere to write.
 
-        Без этой проверки полная карта всплывает тем, что упадёт первым: где-то
-        OSError при записи, где-то сбой git уже после создания файла.
+        Without this check a full card surfaces as whatever fails first: somewhere an
+        OSError on write, somewhere a git failure after the file has been created.
 
-        Сбой самой проверки наружу уходит как ``OSError`` и становится повтором, а не
-        отказом: недоступный на миг каталог vault — то же поправимое внешнее условие,
-        что и мигнувшая сеть, и объявлять из-за него «места на диске нет» было бы
-        и неверно, и необратимо.
+        A failure of the check itself goes out as ``OSError`` and becomes a retry, not a
+        rejection: a vault directory unavailable for a moment is the same recoverable
+        external condition as a network blip, and declaring "no disk space" because of
+        it would be both wrong and irreversible.
         """
         free = shutil.disk_usage(self._cfg.vault_path).free
         if free < MIN_FREE_BYTES:
@@ -735,7 +747,7 @@ class Pipeline:
         return tuple(_LINK_LINE.findall(section.group(1))) if section else ()
 
     def _find_own_note(self, stem: str, msg: Message) -> Path | None:
-        """Заметка этого сообщения, записанная до сбоя, но не отмеченная в Store."""
+        """This message's note, written before a failure but not recorded in the Store."""
         directory = self._cfg.vault_path / self._cfg.inbox_dir
         marks = (f"tg_chat_id: {msg.chat_id}\n", f"tg_message_id: {msg.message_id}\n")
         for candidate in sorted(directory.glob(f"{stem}*.md")):
@@ -749,15 +761,16 @@ class Pipeline:
 
     def _write(self, msg: Message) -> tuple[Message, tuple[str, ...], tuple[str, ...]]:
         transcript = msg.transcript or ""
-        # Время берётся из строки приёма, а не из часов: у повтора то же имя файла.
-        # Строка уже локализована в Store, второго преобразования зоны здесь нет:
-        # иначе имя файла зависело бы от зоны процесса на момент чтения.
+        # The time comes from the intake row, not from the clock: a retry gets the same
+        # file name. The row is already localised in the Store, there is no second
+        # timezone conversion here: otherwise the file name would depend on the
+        # process's zone at the time of reading.
         created = datetime.fromisoformat(msg.received_at)
         asr_failed = _asr_failed(msg)
         plain_title = title_from_transcript(transcript) if transcript else "Голосовая заметка"
-        # Имя файла — только от детерминированного заголовка. Заголовок модели в имени
-        # сделал бы имя зависящим от недетерминированного ответа, и повтор после
-        # падения не нашёл бы свою заметку.
+        # The file name derives only from the deterministic title. A model title in the
+        # name would make the name depend on a nondeterministic response, and a retry
+        # after a crash would not find its own note.
         filename = note_filename(created, plain_title)
 
         existing = self._find_own_note(filename.removesuffix(".md"), msg)
@@ -765,19 +778,20 @@ class Pipeline:
             rel = str(existing.relative_to(self._cfg.vault_path))
             digest = hashlib.sha256(existing.read_bytes()).hexdigest()
             links = self._links_in(rel)
-            # Концепты не пересчитываются: заметка уже была записана, и повторный
-            # bump_concept создал бы файл раньше настоящего второго упоминания.
-            # Но их ПУТИ собрать обязательно: если прошлый проход успел записать
-            # файл концепта и упал до перехода в NOTED, этот файл остался вне git
-            # навсегда — следующее упоминание увидит target.exists() и пропустит
-            # его. Коммит уже закоммиченного файла безвреден: commit_paths
-            # проверяет diff --cached и выходит, когда нечего коммитить.
+            # Concepts are not recounted: the note was already written, and a repeated
+            # bump_concept would create the file before the real second mention.
+            # But their PATHS must be collected: if the previous pass managed to write
+            # the concept file and crashed before the transition to NOTED, that file
+            # stayed outside git forever — the next mention would see target.exists()
+            # and skip it. Committing an already committed file is harmless:
+            # commit_paths checks diff --cached and exits when there is nothing to
+            # commit.
             concept_paths: tuple[str, ...] = self._own_concept_paths(msg)
         else:
-            # Проверка места — после поиска своей заметки, а не до: в окне между
-            # записью файла и переходом в NOTED заметка уже лежит на диске, и
-            # отказ по месту похоронил бы готовую работу вместе с ответом
-            # «заметка не создана», который в этом случае был бы ложью.
+            # The space check comes after the search for our own note, not before: in the
+            # window between writing the file and the transition to NOTED the note is
+            # already on disk, and a refusal over space would bury finished work along
+            # with a reply "note not created", which in this case would be a lie.
             self._check_space()
             self._index.rebuild()
             enriched = validate_enrichment(
@@ -786,18 +800,19 @@ class Pipeline:
             title = enriched.title or plain_title
             mentions = self._index.find_mentions(transcript, limit=self._cfg.max_links_per_note)
             deterministic, _unknown = self._index.validate_links(mentions)
-            # Концепты попадают в ссылки сознательно, хотя рядом стоит правило
-            # «ссылки на несуществующие заметки отбрасываются». Противоречия нет:
-            # отбрасывается то, что модель ВЫДУМАЛА как существующее, а концепт
-            # заявлен новым и пишется нерезолвнутой ссылкой нарочно — Obsidian такие
-            # держит и показывает полым узлом, а файл появится на втором упоминании.
+            # Concepts go into the links deliberately, even though the rule "links to
+            # nonexistent notes are dropped" stands right beside it. There is no
+            # contradiction: what is dropped is what the model INVENTED as existing,
+            # while a concept is declared new and is written as an unresolved link on
+            # purpose — Obsidian keeps such links and shows them as a hollow node, and
+            # the file will appear on the second mention.
             merged: list[str] = []
             for name in (*enriched.links, *deterministic, *enriched.new_concepts):
                 if name not in merged:
                     merged.append(name)
             links = tuple(merged[: self._cfg.max_links_per_note])
-            # Оба заголовка уходят в aliases: заметка бота должна быть достижимой
-            # целью ссылки и по словам транскрипта, и по названию от модели.
+            # Both titles go into aliases: a bot note must be a reachable link target
+            # both by the transcript's words and by the model's name.
             aliases = (title,) if title == plain_title else (title, plain_title)
             content = NoteContent(
                 title=title,
@@ -806,10 +821,10 @@ class Pipeline:
                 tg_chat_id=msg.chat_id,
                 tg_message_id=msg.message_id,
                 lang=_NOTE_LANG,
-                # Заголовки уходят в aliases, иначе заметка бота не может быть целью
-                # ссылки: ключи сопоставления строятся из имени файла, а бот называет
-                # файлы датой и латинским слагом, с которым русская речь не совпадёт
-                # никогда. Без этого граф по заметкам бота остаётся пустым.
+                # Titles go into aliases, otherwise a bot note cannot be a link target:
+                # matching keys are built from the file name, and the bot names files
+                # with a date and a Latin slug, which Russian speech will never match.
+                # Without this the graph over bot notes stays empty.
                 aliases=aliases,
                 links=links,
                 asr=msg.asr_engine,
@@ -823,16 +838,16 @@ class Pipeline:
             rel = str(path.relative_to(self._cfg.vault_path))
             concept_paths = self._materialize_concepts(
                 msg,
-                # Только то, что реально попало в заметку: иначе концепт получает
-                # упоминание и файл, а ссылки на него нет ни в одной заметке —
-                # висячий узел графа, и порог срабатывает по заметкам, которые этот
-                # концепт не упоминают.
+                # Only what actually made it into the note: otherwise a concept gets a
+                # mention and a file but no note links to it — a dangling graph node, and
+                # the threshold fires on notes that do not mention the concept.
                 tuple(name for name in enriched.new_concepts if name in links),
                 rel,
             )
 
-        # attempts обнуляется на каждом удачном шаге: счётчик означает «неудач подряд
-        # на текущем шаге», иначе порог уведомления срабатывал бы от суммы по разным шагам.
+        # attempts is reset on every successful step: the counter means "consecutive
+        # failures on the current step", otherwise the notification threshold would fire
+        # on a sum across different steps.
         self._store.set_state(
             msg.chat_id,
             msg.message_id,
@@ -849,14 +864,14 @@ class Pipeline:
     def _materialize_concepts(
         self, msg: Message, concepts: tuple[str, ...], note_rel: str
     ) -> tuple[str, ...]:
-        """Создаёт заметки-концепты, достигшие порога. Возвращает их пути.
+        """Creates concept notes that have reached the threshold. Returns their paths.
 
-        Порог два, а не один: концепт, встретившийся однажды, скорее случайность, и
-        vault не должен зарастать пустыми файлами. До порога ссылка остаётся
-        нерезолвнутой, что Obsidian переносит спокойно.
+        The threshold is two, not one: a concept seen once is more likely an accident,
+        and the vault should not overgrow with empty files. Below the threshold the link
+        stays unresolved, which Obsidian tolerates calmly.
 
-        Ни один существующий файл не правится. Ссылки в обеих заметках резолвятся
-        задним числом сами — текст ссылки уже совпадает с именем нового файла.
+        No existing file is edited. The links in both notes resolve retroactively on
+        their own — the link text already matches the new file's name.
         """
         created: list[str] = []
         for name in concepts:
@@ -874,8 +889,8 @@ class Pipeline:
                     f"# {name}\n",
                 )
             except OSError as exc:
-                # Основная заметка уже на диске и уедет сама; ссылка останется
-                # нерезолвнутой до следующего упоминания.
+                # The main note is already on disk and will go out on its own; the link
+                # stays unresolved until the next mention.
                 log.warning(
                     "заметка-концепт %r для сообщения (%s, %s) не создана: %s",
                     name,
@@ -890,17 +905,18 @@ class Pipeline:
         return tuple(created)
 
     def _own_concept_paths(self, msg: Message) -> tuple[str, ...]:
-        """Пути файлов концептов, которые этот ответ модели мог создать.
+        """Paths of the concept files that this model response may have created.
 
-        Имена читаются из сохранённого JSON напрямую, БЕЗ validate_enrichment: та
-        разделяет концепты на существующие и новые, и как только индекс узнаёт про
-        созданный Concepts/<Имя>.md, имя уезжает в links, а список новых пустеет.
-        Прежняя версия поэтому работала только пока индекс случайно устарел, и одного
-        мигнувшего fetch хватало, чтобы файл остался вне git навсегда.
+        The names are read from the saved JSON directly, WITHOUT validate_enrichment:
+        that splits concepts into existing and new, and as soon as the index learns
+        about the created Concepts/<Name>.md, the name moves to links and the list of
+        new ones empties. The earlier version therefore worked only while the index
+        happened to be stale, and a single failed fetch was enough for the file to stay
+        outside git forever.
 
-        Возвращаются только существующие файлы. Коммит уже закоммиченного файла
-        безвреден: commit_paths проверяет diff --cached и выходит, когда нечего
-        коммитить.
+        Only existing files are returned. Committing an already committed file is
+        harmless: commit_paths checks diff --cached and exits when there is nothing to
+        commit.
         """
         if not msg.enrichment:
             return ()
@@ -931,20 +947,20 @@ class Pipeline:
     def _commit_and_push(
         self, msg: Message, extra_paths: tuple[str, ...] = ()
     ) -> tuple[Message, bool]:
-        """Возвращает сообщение и признак «git подвёл», по которому проход прерывается."""
+        """Returns the message and a "git failed" flag, on which the pass is interrupted."""
         rel = msg.note_path
         if rel is None or not (self._cfg.vault_path / rel).is_file():
             self._fail(msg, f"заметка не найдена на диске: {rel}")
             return self._reload(msg), False
-        # Заметка и созданные для неё концепты уезжают одним коммитом: иначе ссылка
-        # резолвилась бы на маке раньше, чем там появится её цель.
+        # The note and the concepts created for it go out in one commit: otherwise the
+        # link would resolve on the Mac before its target appears there.
         paths = [rel, *(p for p in extra_paths if (self._cfg.vault_path / p).is_file())]
 
-        # InvariantViolation и PushFailed — подклассы GitError, поэтому порядок важен:
-        # первым идёт остановка, вторым — общий повтор.
+        # InvariantViolation and PushFailed are subclasses of GitError, so the order
+        # matters: the halt comes first, the general retry second.
         try:
             self._git.fetch_and_fast_forward()
-            # Запись не коммитится никогда: в коммит уходит только заметка.
+            # The recording is never committed: only the note goes into the commit.
             self._git.commit_paths(paths, f"Add note: {rel}")
             self._git.push()
         except InvariantViolation as exc:
@@ -979,7 +995,7 @@ class Pipeline:
             )
         else:
             if msg.attempts:
-                # «Доехало с опозданием» и «висит неделю» должны различаться в журнале.
+                # "Arrived late" and "hanging for a week" must differ in the log.
                 log.info(
                     "заметка сообщения (%s, %s) закоммичена после %d неудачных попыток",
                     msg.chat_id,
@@ -998,34 +1014,35 @@ class Pipeline:
 
 
 def _concept_name_or_none(raw: str) -> str | None:
-    """Имя, пригодное и как текст вики-ссылки, и как имя файла, иначе None."""
+    """A name usable both as wiki-link text and as a file name, otherwise None."""
     name = unicodedata.normalize("NFC", raw).strip()
     if not 2 <= len(name) <= 60:
         return None
     if any(_unsafe_char(ch) for ch in name) or _OBSIDIAN_COMMENT in name:
         return None
-    # Ведущая точка — скрытый файл или "..md"; завершающая ломает имя на части
-    # файловых систем и выглядит опечаткой.
+    # A leading dot is a hidden file or "..md"; a trailing one breaks the name on some
+    # file systems and looks like a typo.
     if name.startswith(".") or name.endswith("."):
         return None
     return name
 
 
-# Больше этого числа предложений модель не делает, а квадратичные проверки на
-# списке из десятков тысяч элементов занимают секунды на Pi. Режем до проверок.
-# Бюджет заметки — пять ссылок, так что сотня предложений уже двадцатикратный запас.
-# Цифра взята как заведомо достаточная, а не замером: смысл среза не в точности, а в
-# том, чтобы квадратичные проверки не получили на вход десятки тысяч элементов.
+# The model does not make more suggestions than this, and quadratic checks over a list
+# of tens of thousands of items take seconds on the Pi. The cut comes before the checks.
+# The note's budget is five links, so a hundred suggestions is already a twentyfold
+# margin. The figure was picked as obviously sufficient, not measured: the point of the
+# cut is not precision but keeping tens of thousands of items away from the quadratic
+# checks.
 _MAX_SUGGESTIONS = 100
 
 
 def validate_enrichment(raw: str | None, index: VaultIndex, budget: int) -> Enrichment:
-    """Проверяет ответ модели по реальному индексу.
+    """Validates the model's response against the real index.
 
-    Любой непригодный ответ даёт пустой результат, а не ошибку: заметка создаётся
-    всегда, а отсутствие обогащения ничего не ломает. Этим функция отличается от
-    enrich.py, где несовпадение формы — сбой: там надо отличить сломанную модель от
-    пустого результата, здесь уже нечего отличать.
+    Any unusable response yields an empty result rather than an error: a note is always
+    created, and the absence of enrichment breaks nothing. This is how the function
+    differs from enrich.py, where a shape mismatch is a failure: there a broken model
+    has to be told apart from an empty result, here there is nothing left to tell apart.
     """
     if not raw:
         return Enrichment(None, (), ())
@@ -1049,8 +1066,8 @@ def validate_enrichment(raw: str | None, index: VaultIndex, budget: int) -> Enri
     for name in known:
         add_link(name)
 
-    # Имя, совпавшее с существующей заметкой или её алиасом, — это связь, а не новый
-    # концепт: иначе бот создал бы второй файл про то же самое.
+    # A name that matches an existing note or its alias is a link, not a new concept:
+    # otherwise the bot would create a second file about the same thing.
     existing, fresh = index.validate_links(_texts(data.get("new_concepts")))
     for name in existing:
         add_link(name)
@@ -1061,18 +1078,19 @@ def validate_enrichment(raw: str | None, index: VaultIndex, budget: int) -> Enri
         if concept is None:
             continue
         key = index.key_for(concept)
-        # Пустой ключ означает, что в имени нет ни одного токена, который индекс
-        # умеет сопоставлять: латиница, кириллица, цифры. Такое имя не совпадёт ни с
-        # чем никогда, поэтому концептом не становится. Следствие: имена целиком из
-        # иероглифов или греческого отбрасываются — это предел токенайзера, а не
-        # решение про языки, и он задокументирован тестом ниже.
+        # An empty key means the name has no tokens the index knows how to match: Latin,
+        # Cyrillic, digits. Such a name will never match anything, so it does not become
+        # a concept. A consequence: names made entirely of CJK characters or Greek are
+        # dropped — that is a tokenizer limit, not a decision about languages, and the
+        # test below documents it.
         if key and key not in seen:
             seen.add(key)
             concepts.append(concept)
 
-    # Бюджет общий на связи и концепты: без него через двести заметок всё связано со
-    # всем и граф превращается в кашу. Существующие заметки идут первыми — связь с
-    # тем, что уже есть, ценнее обещания нового файла.
+    # The budget is shared between links and concepts: without it, after two hundred
+    # notes everything is linked to everything and the graph turns to mush. Existing
+    # notes go first — a link to something that already exists is worth more than a
+    # promise of a new file.
     room = max(budget, 0)
     links = links[:room]
     concepts = concepts[: max(room - len(links), 0)]
@@ -1093,14 +1111,14 @@ def _texts(value: object) -> list[str]:
 def _title_or_none(value: object) -> str | None:
     if not isinstance(value, str):
         return None
-    # Скобки вики-ссылки убираются: заголовок уходит в H1 заметки, и [[Docker]] там
-    # стал бы настоящей ссылкой на другую заметку, которой владелец не просил.
+    # Wiki-link brackets are stripped: the title goes into the note's H1, and [[Docker]]
+    # there would become a real link to another note the owner did not ask for.
     cleaned = unicodedata.normalize("NFC", value).replace("[[", "").replace("]]", "")
     collapsed = " ".join(cleaned.split())
-    # Невидимое и управляющее отбрасывается целиком: NUL делает заметку бинарной для
-    # git, то есть диффов по ней больше не будет ни на Pi, ни на маке, а нулевой
-    # пробел даёт заголовок и алиас, которых не видно глазом. str.split() их не
-    # убирает — для него это не пробелы.
+    # Invisible and control characters are rejected outright: NUL makes the note binary
+    # to git, i.e. there will be no diffs for it either on the Pi or on the Mac, and a
+    # zero-width space gives a title and alias that cannot be seen by eye. str.split()
+    # does not strip them — to it they are not whitespace.
     if any(_unprintable_char(ch) for ch in collapsed):
         return None
     if not _TITLE_MIN <= len(collapsed) <= _TITLE_MAX:

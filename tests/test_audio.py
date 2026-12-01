@@ -149,7 +149,7 @@ def test_convert_detects_mid_stream_corruption(tmp_path: Path) -> None:
 def test_convert_loss_tolerance_is_flat_not_proportional(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """На часовой записи 1% — это 36 секунд речи, которых в заметке не будет."""
+    """On an hour-long recording 1% is 36 seconds of speech that will not be in the note."""
     src = tmp_path / "a.ogg"
     src.write_bytes(b"ffmpeg is faked")
     dst = tmp_path / "out.wav"

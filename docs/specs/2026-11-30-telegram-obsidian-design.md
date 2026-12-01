@@ -1,158 +1,167 @@
-# Telegram → Obsidian: дизайн
+# Telegram → Obsidian: Design
 
-Дата: 2026-11-30
-Статус: согласован, готов к написанию плана реализации
+Date: 2026-11-30
+Status: approved, ready for an implementation plan to be written
 
-## 1. Цель
+## 1. Goal
 
-Голосовое или текстовое сообщение Telegram-боту превращается в заметку в Obsidian-vault:
-с осмысленным заголовком, тегами, корректными `[[wiki-ссылками]]` на существующие заметки
-и, как следствие, с рёбрами во встроенном графе Obsidian.
+A voice or text message sent to a Telegram bot becomes a note in an Obsidian vault:
+with a meaningful title, tags, correct `[[wiki-links]]` to existing notes and, as a
+result, edges in Obsidian's built-in graph.
 
-### Критерии успеха
+### Success criteria
 
-1. **Ни одно сообщение не теряется и не дублируется.** Это главный критерий, заданный
-   владельцем явно: предыдущая реализация была отброшена именно из-за ненадёжности,
-   а не из-за качества распознавания или структуры.
-2. Заметка появляется в vault на маке без ручных действий.
-3. Граф Obsidian наполняется связями, а не остаётся плоским списком в `Inbox/`.
-4. Русский — основной язык; английский встречается вкраплениями терминов и иногда целыми
-   сообщениями.
-5. Правка заголовка, папки и связей делается из Telegram, без открывания Obsidian.
+1. **No message is lost or duplicated.** This is the primary criterion, stated
+   explicitly by the owner: the previous implementation was abandoned precisely
+   because of unreliability, not because of recognition quality or structure.
+2. The note appears in the vault on the Mac with no manual action.
+3. The Obsidian graph fills up with connections instead of staying a flat list in
+   `Inbox/`.
+4. Russian is the primary language; English appears as scattered terms and sometimes
+   as whole messages.
+5. Editing the title, folder and links is done from Telegram, without opening
+   Obsidian.
 
-### Обрабатываемые типы сообщений
+### Supported message types
 
-Фазы 1–4 обрабатывают только `text`, `voice` и `audio`. Пересланные сообщения
-обрабатываются как текст, с указанием источника в frontmatter (`forwarded_from`).
+Phases 1–4 handle only `text`, `voice` and `audio`. Forwarded messages are handled as
+text, with the source recorded in the frontmatter (`forwarded_from`).
 
-Фото, видео, документы, стикеры, опросы и видеосообщения (`video_note`) в фазах 1–4
-**не обрабатываются**: бот отвечает, что тип не поддержан, и не создаёт заметку.
-Это сознательное сужение, чтобы не плодить полупустые заметки до того, как основной
-путь станет надёжным.
+Photos, videos, documents, stickers, polls and video messages (`video_note`) are
+**not handled** in phases 1–4: the bot replies that the type is not supported and does
+not create a note. This is a deliberate narrowing of scope, so that we do not
+produce half-empty notes before the main path is reliable.
 
-### Вне рамок
+### Out of scope
 
-Мультипользовательность, веб-интерфейс, Docker, работа с vault на телефоне,
-двусторонняя синхронизация правок из Obsidian обратно в Telegram, OCR изображений.
+Multi-user support, a web interface, Docker, working with the vault on a phone,
+two-way sync of edits from Obsidian back to Telegram, OCR of images.
 
-## 2. Что было раньше и почему умерло
+## 2. What existed before and why it died
 
-В существующем vault (приватный git-репозиторий заметок, далее `<vault-repo>`)
-есть 8 заметок, созданных предыдущей версией бота, последняя — 31.01.2026. Диагностика:
+The existing vault (a private git repository of notes, referred to below as
+`<vault-repo>`) holds 8 notes created by the previous version of the bot, the latest
+dated 31.01.2026. Diagnosis:
 
-**Причина смерти — топология git, а не код бота.** Настройки `obsidian-git` на маке:
+**The cause of death was the git topology, not the bot's code.** The `obsidian-git`
+settings on the Mac:
 
 ```
-autoSaveInterval: 5      автокоммит каждые 5 минут
-autoPushInterval: 0      автопуша нет
-autoPullInterval: 0      автопула нет
-autoPullOnBoot: true     пул только при старте Obsidian
+autoSaveInterval: 5      autocommit every 5 minutes
+autoPushInterval: 0      no autopush
+autoPullInterval: 0      no autopull
+autoPullOnBoot: true     pull only when Obsidian starts
 ```
 
-Мак коммитил локально каждые 5 минут и не пулил. Бот независимо пушил `Add note: ...`
-в тот же remote. Две расходящиеся истории в одной ветке → пуш с мака отваливается либо
-заметки бота не доезжают. Любой бот в такой схеме умрёт так же.
+The Mac committed locally every 5 minutes and never pulled. The bot independently
+pushed `Add note: ...` to the same remote. Two divergent histories on one branch → the
+push from the Mac fails, or the bot's notes never arrive. Any bot in this setup would
+die the same way.
 
-**Дефекты формата, видимые в артефактах:**
+**Format defects visible in the artifacts:**
 
-- `Untitled.md.md`, `rattatatatatata.md.md` — расширение добавлялось дважды;
-- метаданные писались простым текстом в хвосте заметки, а не в YAML frontmatter:
-  `Saved At: ... / From User: @<username> (ID: ...) / Tags: #Docker #Deployment`;
-- теги были плоским текстом, `[[ссылок]]` не было вообще — граф был пустой;
-- LLM переосмысливала мусор: голосовое «ратататата» стало заметкой
-  «Repetitive Sound Expression», «привет» — «Russian Greeting».
+- `Untitled.md.md`, `rattatatatatata.md.md` — the extension was appended twice;
+- metadata was written as plain text at the end of the note rather than in YAML
+  frontmatter: `Saved At: ... / From User: @<username> (ID: ...) / Tags: #Docker #Deployment`;
+- tags were flat text and there were no `[[links]]` at all — the graph was empty;
+- the LLM over-interpreted garbage: a voice message of "ratatatata" (a burst of nonsense
+  syllables) became a note titled "Repetitive Sound Expression", and "privet"
+  ("hello") became "Russian Greeting".
 
-Все четыре дефекта адресованы в разделах 6, 7 и 11.
+All four defects are addressed in sections 6, 7 and 11.
 
-## 3. Принятые решения и обоснования
+## 3. Decisions and their rationale
 
-### 3.1. Распознавание речи: OpenAI `gpt-transcribe`
+### 3.1. Speech recognition: OpenAI `gpt-transcribe`
 
-Решение владельца: не использовать продукты и модели российского происхождения.
-Под это исключение попадают GigaAM (Сбер), Vosk/Alpha Cephei, T-one (Т-Технологии)
-и Yandex SpeechKit.
+Owner's decision: do not use products or models of Russian origin. This exclusion
+covers GigaAM (Sber), Vosk/Alpha Cephei, T-one (T-Technologies) and Yandex SpeechKit.
 
-Замеры проведены на целевом железе (Raspberry Pi 5, 8 ГБ, 4×Cortex-A76 @2.4 ГГц,
-Debian 13, `onnxruntime 1.32.0` cp313/aarch64) на 28 сэмплах: 10 коротких команд
-Golos Crowd, 8 фрагментов спонтанной техно-речи podlodka_speech, 10 английских
-LibriSpeech. Полные цифры — в приложении А.
+Measurements were taken on the target hardware (Raspberry Pi 5, 8 GB, 4×Cortex-A76
+@2.4 GHz, Debian 13, `onnxruntime 1.32.0` cp313/aarch64) on 28 samples: 10 short
+commands from Golos Crowd, 8 fragments of spontaneous technical speech from
+podlodka_speech, and 10 English LibriSpeech samples. The full figures are in
+appendix A.
 
-Лучший локальный вариант из допустимых — Parakeet TDT 0.6B v3 (Nvidia):
-WER 0.099 на спонтанной русской речи, 0.014 на английской, 1504 МБ RAM, RTFx 7.6.
-По независимому бенчмарку TypeWhisper (300 русских клипов, октябрь 2026)
-`gpt-4o-transcribe` даёт 4.8% на чистой русской речи против 10.1% у Parakeet,
-а также лучший результат в шуме (4.1%) и лучшую пунктуацию (89%).
+The best local option among the permitted ones is Parakeet TDT 0.6B v3 (Nvidia):
+WER 0.099 on spontaneous Russian speech, 0.014 on English, 1504 MB RAM, RTFx 7.6.
+According to the independent TypeWhisper benchmark (300 Russian clips, October 2026),
+`gpt-4o-transcribe` scores 4.8% on clean Russian speech against 10.1% for Parakeet,
+and also has the best result in noise (4.1%) and the best punctuation (89%).
 
-Вывод: облачный OpenAI примерно вдвое точнее лучшего доступного локального варианта.
-Выбран `gpt-transcribe` — он же рекомендован вендором для файлов; `whisper-1` и
-`gpt-4o-transcribe` по сторонним данным отключаются 26.02.2027, строить на них нельзя.
+Conclusion: cloud OpenAI is roughly twice as accurate as the best available local
+option. `gpt-transcribe` was chosen — it is also the one the vendor recommends for
+files; `whisper-1` and `gpt-4o-transcribe` are, according to third-party data, being
+shut down on 26.02.2027, so nothing can be built on them.
 
-**Принятая цена решения:** внешняя зависимость попадает в основной путь, что ослабляет
-критерий 1. Компенсируется разделом 9: аудио сохраняется всегда, заметка создаётся всегда,
-расшифровка догоняет ретраями. Локальный fallback отложен в фазу 5 (раздел 12),
-интерфейс под него заложен сразу.
+**The accepted price of this decision:** an external dependency enters the main path,
+which weakens criterion 1. This is compensated by section 9: audio is always saved,
+the note is always created, and the transcript catches up through retries. The local
+fallback is deferred to phase 5 (section 12); the interface for it is in place from
+the start.
 
-### 3.2. Осмысление: OpenAI LLM
+### 3.2. Interpretation: OpenAI LLM
 
-Локальная LLM отвергнута: на Pi 5 модель класса 4B в Q4 это ~2.5 ГБ и 3–5 ток/с
-при ~4.4 ГБ свободной памяти, которую уже делят посторонние долгоживущие процессы
-и браузер в графической сессии. С переходом на облачный ASR локальные модели вообще не нужны,
-и давление на память исчезает.
+A local LLM was rejected: on the Pi 5 a 4B-class model at Q4 is ~2.5 GB and 3–5
+tokens/s, with ~4.4 GB of free memory that is already shared with unrelated
+long-running processes and a browser in the graphical session. With the move to cloud
+ASR, local models are not needed at all, and the memory pressure disappears.
 
-LLM отвечает за заголовок, теги, алиасы и предложения семантических связей.
-Ограничения на неё — в разделе 7.
+The LLM is responsible for the title, tags, aliases and suggestions for semantic
+links. The constraints on it are in section 7.
 
-### 3.3. Язык реализации: Python
+### 3.3. Implementation language: Python
 
-Rust отклонён несмотря на предпочтение владельца: вся сложность задачи — в русской
-морфологии, markdown, машине состояний и промптах, а не в производительности.
-Тяжёлых вычислений в процессе бота не осталось вообще.
+Rust was rejected despite the owner's preference: all the complexity of the task is in
+Russian morphology, markdown, the state machine and the prompts, not in performance.
+No heavy computation is left in the bot process at all.
 
-### 3.4. Доставка в vault: git, origin на GitHub
+### 3.4. Delivery to the vault: git, origin on GitHub
 
-Vault нужен только на маке (решение владельца). Origin остаётся существующий —
-`<vault-repo>` (решение владельца). Вариант с переносом origin
-на сам Pi рассматривался и отклонён.
+The vault is needed only on the Mac (owner's decision). The existing origin stays —
+`<vault-repo>` (owner's decision). The option of moving origin onto the Pi itself was
+considered and rejected.
 
-Внешние зависимости в итоге: Telegram API, OpenAI API, GitHub.
+The resulting external dependencies: Telegram API, OpenAI API, GitHub.
 
-Проверено на 2026-11-30: репозиторий **приватный** (API GitHub без авторизации отдаёт 404),
-то есть заметки не видны публично. Мак и GitHub находятся на одном коммите
-(`5031236`) — январская поломка расхождения не оставила, стартовое состояние чистое.
+Verified on 2026-11-30: the repository is **private** (the GitHub API returns 404
+without authorization), so the notes are not publicly visible. The Mac and GitHub are
+on the same commit (`5031236`) — the January breakage left no divergence behind, so the
+starting state is clean.
 
-## 4. Архитектура
+## 4. Architecture
 
-Семь модулей, каждый с одной ответственностью.
+Seven modules, each with a single responsibility.
 
-| Модуль | Ответственность | Зависимости |
+| Module | Responsibility | Dependencies |
 |---|---|---|
-| `tgbot/` | приём сообщений, ответы, инлайн-кнопки | aiogram 3, `store` |
-| `store/` | SQLite-очередь, машина состояний, идемпотентность | stdlib `sqlite3` |
+| `tgbot/` | receiving messages, replies, inline buttons | aiogram 3, `store` |
+| `store/` | SQLite queue, state machine, idempotency | stdlib `sqlite3` |
 | `asr/` | `transcribe(audio_path, lang) -> Transcript` | OpenAI SDK, ffmpeg |
 | `enrich/` | `enrich(text, candidates) -> Enrichment` | OpenAI SDK |
-| `index/` | индекс заголовков/алиасов/тегов vault, retrieval кандидатов, валидация ссылок | snowballstemmer |
-| `notes/` | запись markdown: имена, frontmatter, атомарность | stdlib |
-| `vaultgit/` | единственный писатель в git, коммит и пуш под локом | stdlib `subprocess` |
+| `index/` | index of vault titles/aliases/tags, candidate retrieval, link validation | snowballstemmer |
+| `notes/` | markdown writing: names, frontmatter, atomicity | stdlib |
+| `vaultgit/` | the only writer to git, commit and push under a lock | stdlib `subprocess` |
 
-`tgbot` не выполняет ни ASR, ни запись файлов, ни git — только принимает, ставит
-в очередь и отвечает. Это даёт возможность тестировать конвейер без Telegram.
+`tgbot` performs no ASR, no file writing and no git — it only receives, enqueues and
+replies. This makes it possible to test the pipeline without Telegram.
 
-## 5. Поток данных и машина состояний
+## 5. Data flow and state machine
 
 ```
 Telegram update
   → store: INSERT (chat_id, message_id) UNIQUE        [received]
-  → audio? download .ogg → AUDIO_DIR (вне vault) → ffmpeg → 16k mono FLAC
+  → audio? download .ogg → AUDIO_DIR (outside the vault) → ffmpeg → 16k mono FLAC
   → asr: gpt-transcribe                                [transcribed]
-  → index: retrieval кандидатов
+  → index: candidate retrieval
   → enrich: LLM → title, tags, aliases, links          [enriched]
-  → index: валидация ссылок по реальному индексу
-  → notes: атомарная запись Inbox/*.md                 [noted]
+  → index: validate links against the real index
+  → notes: atomic write of Inbox/*.md                  [noted]
   → vaultgit: add + commit + push                      [committed]
-  → tgbot: ответ со ссылкой obsidian:// и кнопками
+  → tgbot: reply with an obsidian:// link and buttons
 ```
 
-### Таблица `messages`
+### The `messages` table
 
 ```sql
 CREATE TABLE messages (
@@ -162,79 +171,83 @@ CREATE TABLE messages (
   received_at  TEXT    NOT NULL,
   audio_path   TEXT,
   transcript   TEXT,
-  enrichment   TEXT,               -- JSON ответа LLM, как получен
+  enrichment   TEXT,               -- JSON of the LLM response, as received
   note_path    TEXT,
-  note_hash    TEXT,               -- sha256 файла на момент записи ботом
+  note_hash    TEXT,               -- sha256 of the file at the time the bot wrote it
   attempts     INTEGER NOT NULL DEFAULT 0,
   last_error   TEXT,
   PRIMARY KEY (chat_id, message_id)
 );
 ```
 
-### Таблица `concepts`
+### The `concepts` table
 
-Счётчик упоминаний концептов, на котором работает порог создания из 7.3.
+A counter of concept mentions, which drives the creation threshold from 7.3.
 
 ```sql
 CREATE TABLE concepts (
-  name        TEXT PRIMARY KEY,   -- нормализованное имя концепта
+  name        TEXT PRIMARY KEY,   -- normalized concept name
   mentions    INTEGER NOT NULL DEFAULT 0,
-  first_note  TEXT,               -- путь заметки с первым упоминанием
-  note_path   TEXT,               -- путь Concepts/<name>.md, когда создан
+  first_note  TEXT,               -- path of the note with the first mention
+  note_path   TEXT,               -- path of Concepts/<name>.md, once created
   created_at  TEXT
 );
 ```
 
-### Таблица `tag_counts`
+### The `tag_counts` table
 
-Счётчик заметок по тегам, на котором работает порог MOC из 7.3.
+A counter of notes per tag, which drives the MOC threshold from 7.3.
 
 ```sql
 CREATE TABLE tag_counts (
   tag       TEXT PRIMARY KEY,
   notes     INTEGER NOT NULL DEFAULT 0,
-  moc_path  TEXT                  -- путь Maps/<Тема>.md, когда создан
+  moc_path  TEXT                  -- path of Maps/<Topic>.md, once created
 );
 ```
 
-SQLite в режиме WAL. Ключевые свойства:
+SQLite runs in WAL mode. Key properties:
 
-- **Идемпотентность.** `PRIMARY KEY (chat_id, message_id)`: повторный апдейт от Telegram
-  (а он бывает при ретраях) не создаёт вторую заметку.
-- **Краш-резюме.** Каждый переход состояния — отдельный коммит транзакции. Процесс убит
-  на любом шаге → при старте бот находит все записи не в `committed` и продолжает
-  с последнего достигнутого состояния.
-- **Стабильность при нестабильной LLM.** `enrichment` сохраняется до записи файла.
-  Ретрай после сбоя использует сохранённый ответ и даёт ту же заметку, а не вторую
-  с другим заголовком.
+- **Idempotency.** `PRIMARY KEY (chat_id, message_id)`: a repeated update from Telegram
+  (which happens on retries) does not create a second note.
+- **Crash resume.** Each state transition is a separate transaction commit. If the
+  process is killed at any step, on startup the bot finds all records not in
+  `committed` and continues from the last state reached.
+- **Stability despite an unstable LLM.** `enrichment` is saved before the file is
+  written. A retry after a failure uses the saved response and produces the same note,
+  not a second one with a different title.
 
-### Инвариант, на котором держится надёжность
+### The invariant that reliability rests on
 
-**Бот только создаёт новые файлы. Бот никогда не редактирует существующие.**
+**The bot only creates new files. The bot never edits existing ones.**
 
-Это возможно потому, что граф Obsidian неориентированный: в
-[документации](https://github.com/obsidianmd/obsidian-help/blob/master/en/Plugins/Graph%20view.md)
-узлы — кружки, а рёбра — линии между двумя узлами, без направления. Односторонней ссылки
-из новой заметки в старую достаточно, чтобы ребро появилось и было видно с обеих сторон.
-Дописывать обратные ссылки в старые заметки для графа не нужно.
+This is possible because the Obsidian graph is undirected: in the
+[documentation](https://github.com/obsidianmd/obsidian-help/blob/master/en/Plugins/Graph%20view.md)
+nodes are circles and edges are lines between two nodes, with no direction. A
+one-way link from a new note to an old one is enough for the edge to appear and be
+visible from both sides. There is no need to append backlinks to old notes for the
+graph.
 
-Следствие: множество файлов, которые пишет бот, и множество файлов, которые правит
-владелец, не пересекаются. Merge-конфликт физически не из чего собрать.
+Consequence: the set of files the bot writes and the set of files the owner edits do
+not intersect. There is simply nothing a merge conflict could be built from.
 
-Единственное исключение, где бот трогает уже записанный им файл, — авто-апгрейд
-расшифровки (фаза 5): разрешён только если `sha256` файла совпадает с `note_hash`,
-то есть владелец его не касался. Иначе бот предлагает кнопку и ничего не меняет.
+The only exception, where the bot touches a file it has already written, is the
+automatic transcript upgrade (phase 5): it is allowed only if the file's `sha256`
+matches `note_hash`, meaning the owner has not touched it. Otherwise the bot offers a
+button and changes nothing.
 
-## 6. Формат заметки
+## 6. Note format
 
-Имя файла: `Inbox/2026-11-30 1842 slug.md`
+File name: `Inbox/2026-11-30 1842 slug.md`
 
-- дата и время — для естественной сортировки и отсутствия коллизий;
-- `slug` — транслитерация заголовка, до 60 символов, без символов, запрещённых в путях;
-- расширение `.md` добавляется **ровно один раз**, через явную проверку суффикса
-  (прямое лечение `Untitled.md.md`);
-- запись атомарная: временный файл в той же директории + `os.replace`;
-- если путь занят — суффикс `-2`, `-3`; существующий файл **никогда** не перезаписывается.
+- the date and time give natural sorting and rule out collisions;
+- `slug` is a transliteration of the title, up to 60 characters, with no characters
+  forbidden in paths;
+- the `.md` extension is added **exactly once**, via an explicit suffix check (a
+  direct cure for `Untitled.md.md`);
+- writing is atomic: a temporary file in the same directory + `os.replace`;
+- if the path is taken, the suffix `-2`, `-3` is added; an existing file is **never**
+  overwritten.
 
 ```markdown
 ---
@@ -257,298 +270,320 @@ tags: [docker, deployment]
 - [[Имя проекта]]
 ```
 
-Правила содержания:
+Content rules:
 
-- **Транскрипт в теле — дословно и всегда.** LLM его не перезаписывает и не сокращает.
-  Заголовок, теги и ссылки — отдельный слой поверх.
-- Вся машинная метаинформация — в YAML frontmatter, не текстом в хвосте.
-- При сбое ASR frontmatter получает `asr_failed: true` и имя файла записи, а в теле —
-  строка о том, что запись осталась на Pi. **Аудио никогда не коммитится в репозиторий
-  заметок** (решение владельца, 2026-12-01): файлы лежат в отдельном каталоге вне vault,
-  заданном через `AUDIO_DIR`, поэтому ни бот, ни автокоммит obsidian-git не могут втянуть
-  их в историю. Вложение `![[...]]` сознательно не используется: на маке файла нет, и
-  Obsidian показал бы неразрешённую ссылку. Запись не теряется, но доступна только на Pi.
+- **The transcript in the body is verbatim and always present.** The LLM does not
+  overwrite or shorten it. The title, tags and links are a separate layer on top.
+- All machine metadata goes in the YAML frontmatter, not as text at the end.
+- If ASR fails, the frontmatter gets `asr_failed: true` and the name of the recording
+  file, and the body gets a line saying that the recording remained on the Pi. **Audio
+  is never committed to the notes repository** (owner's decision, 2026-12-01): the
+  files live in a separate directory outside the vault, set via `AUDIO_DIR`, so neither
+  the bot nor the obsidian-git autocommit can pull them into the history. The `![[...]]`
+  embed is deliberately not used: the file is not on the Mac, and Obsidian would show
+  an unresolved link. The recording is not lost, but it is available only on the Pi.
 
-## 7. Линковщик и граф
+## 7. The linker and the graph
 
-Два слоя: детерминированный и LLM. Детерминированный не исчезает — он отбирает
-кандидатов и валидирует результат.
+Two layers: a deterministic one and an LLM one. The deterministic layer does not go
+away — it selects candidates and validates the result.
 
-### 7.1. Индекс
+### 7.1. The index
 
-`index/` строит при старте и обновляет по mtime: заголовки всех заметок, их `aliases`
-из frontmatter, существующие теги.
+`index/` builds, at startup, and refreshes by mtime: the titles of all notes, their
+`aliases` from the frontmatter, and the existing tags.
 
-Заголовком заметки для индекса служит имя файла — так устроен сам Obsidian, и цель
-вики-ссылки это тоже имя файла. Для заметок, названных человеком, этого достаточно,
-но заметки бота названы датой и латинским слагом, с которым русская речь не совпадёт
-никогда. Поэтому бот пишет человеческий заголовок в `aliases` своей заметки: без этого
-его собственные заметки не могут быть целью ссылки, и граф по ним остаётся пустым,
-сколько бы сообщений ни пришло. Это детерминированная часть; связи по смыслу, а не по
-совпадению фразы, относятся к обогащению через LLM (раздел 8).
+For indexing purposes, a note's title is its file name — that is how Obsidian itself
+works, and the target of a wiki-link is also a file name. For notes named by a human
+this is enough, but the bot's notes are named with a date and a Latin slug, which
+Russian speech will never match. So the bot writes the human title into the `aliases`
+of its own note: without this, its own notes cannot be the target of a link, and the
+graph stays empty for them no matter how many messages arrive. This is the
+deterministic part; connections by meaning, rather than by phrase match, belong to LLM
+enrichment (section 8).
 
-Поиск упоминаний — по стеммированным n-граммам: и заголовки, и текст сообщения проходят
-одинаковую нормализацию (`ё`→`е`, нижний регистр, стеммер Snowball), после чего
-совпадение ищется по целым токенам. Так ловятся русские падежи
-(«разверни на докере» → `Docker`). Более длинные совпадения имеют приоритет, занятые
-позиции повторно не используются, поэтому `Selective Tunneling in VPN` выигрывает у `VPN`.
+Mentions are found using stemmed n-grams: both the titles and the message text go
+through the same normalization (`ё`→`е`, lowercase, Snowball stemmer), after which a
+match is looked up by whole tokens. This is how Russian cases are caught
+(«разверни на докере» → `Docker`). Longer matches take priority and positions
+already used are not reused, so `Selective Tunneling in VPN` beats `VPN`.
 
-Выбран `snowballstemmer` (чистый Python, без зависимостей и сборки) вместо связки
-`pymorphy3` + `pyahocorasick`: на Python 3.13 он ставится без проблем, а для
-сопоставления заголовков стемминга достаточно, так как ему подвергаются обе стороны.
-Проверено на целевом Pi: «докере» и «докером» дают «докер». Автомат Ахо-Корасик при
-объёме vault до нескольких тысяч заметок выигрыша не даёт — поиск идёт по `dict`.
-Переход на полноценную лемматизацию возможен позже за тем же интерфейсом.
+`snowballstemmer` was chosen (pure Python, no dependencies or build step) over the
+`pymorphy3` + `pyahocorasick` combination: it installs without problems on Python 3.13,
+and stemming is enough for matching titles because it is applied to both sides.
+Verified on the target Pi: «докере» and «докером» both stem to «докер». An Aho-Corasick
+automaton brings no gain for a vault of up to a few thousand notes — lookup goes
+through a `dict`. A move to full lemmatization is possible later behind the same
+interface.
 
-### 7.2. Retrieval → LLM → валидация
+### 7.2. Retrieval → LLM → validation
 
-> Разделы 7.2–7.4 написаны до развёртывания и замещены спекой фазы 3:
-> `2026-12-01-llm-enrichment-design.md`. Там же зафиксировано, что из них взято,
-> что отложено и почему. Ниже — исходный замысел, он оставлен для истории решений.
+> Sections 7.2–7.4 were written before deployment and are superseded by the phase 3
+> spec: `2026-12-01-llm-enrichment-design.md`. It also records what was taken from
+> them, what was deferred and why. What follows is the original design, kept for the
+> history of decisions.
 
 
-Сейчас в vault 8 заметок, весь индекс влезает в промпт целиком. На ~2000 заметках
-заголовки с алиасами — это десятки тысяч токенов на вызов, дорого и шумно. Поэтому
-порядок такой:
+Right now the vault has 8 notes, and the whole index fits into the prompt in full. At
+~2000 notes, titles with aliases come to tens of thousands of tokens per call —
+expensive and noisy. So the order is:
 
-1. детерминированный матчинг даёт shortlist кандидатов (лимит 50);
-2. LLM получает транскрипт, shortlist и текущий словарь тегов, возвращает строгий JSON:
-   `title`, `tags`, `aliases`, `links`, `new_concepts`;
-3. **валидация:** два поля обрабатываются по-разному и это различие принципиально.
-   - `links` — ссылки на **существующие** заметки. Каждая проверяется по индексу,
-     чего нет в vault — отбрасывается. Так пресекаются галлюцинации модели.
-   - `new_concepts` — концепты, которых в vault ещё нет. Они **разрешены** и пишутся
-     как нерезолвнутые ссылки, по правилу порога из 7.3. Валидация здесь другая:
-     проверяется только корректность имени (допустимые символы, длина, отсутствие
-     совпадения с существующей заметкой — такое переносится в `links`).
+1. deterministic matching produces a shortlist of candidates (limit 50);
+2. the LLM receives the transcript, the shortlist and the current tag vocabulary, and
+   returns strict JSON: `title`, `tags`, `aliases`, `links`, `new_concepts`;
+3. **validation:** the two fields are handled differently, and the difference is
+   essential.
+   - `links` — links to **existing** notes. Each one is checked against the index;
+     anything not in the vault is discarded. This stops model hallucinations.
+   - `new_concepts` — concepts that are not in the vault yet. They are **allowed** and
+     written as unresolved links, under the threshold rule from 7.3. Validation here is
+     different: only the correctness of the name is checked (permitted characters,
+     length, no match with an existing note — such a match is moved to `links`).
 
-### 7.3. Правила, которые делают граф читаемым
+### 7.3. Rules that keep the graph readable
 
-Модель только предлагает; форму графа задают правила, а не модель.
+The model only proposes; the shape of the graph is set by rules, not by the model.
 
-- **Бюджет ссылок: 3–5 на заметку**, приоритет конкретному над общим. Без этого через
-  200 заметок всё связано с `[[Работа]]` и `[[Код]]`, и граф превращается в кашу.
-- **Порог создания концепта: 2.** Ссылка `[[PostgreSQL]]` пишется сразу, даже если
-  заметки нет — Obsidian спокойно держит нерезолвнутые ссылки. Заметка-концепт
-  `Concepts/PostgreSQL.md` создаётся только когда концепт встретился во второй раз
-  (счётчик в SQLite). В этот момент ссылки в **обеих** заметках резолвятся задним числом,
-  и при этом не тронут ни один существующий файл. Граф уплотняется сам, vault не зарастает
-  пустыми файлами от однократных упоминаний.
-- **MOC по порогу.** Когда по тегу набирается N заметок (N=7 по умолчанию), создаётся
-  `Maps/<Тема>.md` со списком ссылок. Снова только новый файл. Хабы делают кластеры
-  различимыми глазами.
-- **Алиасы компаундятся.** LLM пишет `aliases: [Докер, docker]`; после этого
-  детерминированный матчинг ловит варианты сам, без вызовов модели. Чем больше заметок,
-  тем лучше vault линкуется собственными силами.
-- **Мусор не обогащается.** Сообщения короче 4 слов или с низкой энтропией («ратататата»)
-  не идут в LLM вообще: сохраняются как есть, заголовок — усечённый транскрипт.
-  Прямое лечение «Repetitive Sound Expression».
+- **Link budget: 3–5 per note**, with priority given to the specific over the general.
+  Without this, after 200 notes everything is linked to `[[Work]]` and `[[Code]]`, and
+  the graph turns into mush.
+- **Concept creation threshold: 2.** A `[[PostgreSQL]]` link is written immediately,
+  even if there is no note — Obsidian holds unresolved links without complaint. The
+  concept note `Concepts/PostgreSQL.md` is created only when the concept is met a
+  second time (a counter in SQLite). At that moment the links in **both** notes resolve
+  retroactively, and not a single existing file is touched in the process. The graph
+  thickens by itself, and the vault does not fill up with empty files from one-off
+  mentions.
+- **MOC by threshold.** When N notes accumulate under a tag (N=7 by default),
+  `Maps/<Topic>.md` is created with a list of links. Again only a new file. Hubs make
+  clusters distinguishable by eye.
+- **Aliases compound.** The LLM writes `aliases: [Докер, docker]`; after that the
+  deterministic matching catches the variants on its own, without model calls. The more
+  notes there are, the better the vault links itself.
+- **Garbage is not enriched.** Messages shorter than 4 words, or with low entropy
+  ("ratatatata"), do not go to the LLM at all: they are saved as is, with a truncated
+  transcript as the title. A direct cure for "Repetitive Sound Expression".
 
-### 7.4. Заголовки
+### 7.4. Titles
 
-Заголовок от LLM, но правится одним тапом из Telegram. Fallback без LLM — первая фраза
-транскрипта до 60 символов.
+The title comes from the LLM but can be edited with one tap from Telegram. The fallback
+without the LLM is the first phrase of the transcript, up to 60 characters.
 
-## 8. Синхронизация
+## 8. Synchronization
 
-Общий origin — приватный репозиторий заметок `<vault-repo>`, ветка `main`.
+The shared origin is the private notes repository `<vault-repo>`, branch `main`.
 
-На Pi:
+On the Pi:
 
-- `~/vault` — рабочий клон, единственный писатель в `Inbox/`, `Concepts/`, `Maps/`;
-  аудио в vault не попадает вообще;
-- доступ к GitHub уже настроен: `~/.ssh/config` содержит секцию `Host github.com`
-  с отдельным `IdentityFile` и `IdentitiesOnly yes`; проверка `ssh -T git@github.com`
-  подтверждает право записи.
-  Новых учётных данных поднимать не нужно;
-- git-identity на Pi уже задан, но коммиты бота должны идти
-  от отдельного автора — `tg-obsidian-bot <bot@localhost>`, задаётся локально в клоне
-  (`git -C ~/vault config user.name/user.email`), чтобы в истории было видно,
-  что сделал бот, а что человек.
+- `~/vault` is the working clone, the only writer to `Inbox/`, `Concepts/` and `Maps/`;
+  audio never gets into the vault at all;
+- access to GitHub is already set up: `~/.ssh/config` contains a `Host github.com`
+  section with a dedicated `IdentityFile` and `IdentitiesOnly yes`; the check
+  `ssh -T git@github.com` confirms write access.
+  No new credentials need to be created;
+- a git identity is already set on the Pi, but the bot's commits must come from a
+  separate author — `tg-obsidian-bot <bot@localhost>`, set locally in the clone
+  (`git -C ~/vault config user.name/user.email`), so that the history shows what the
+  bot did and what a human did.
 
-На маке, в существующем vault:
+On the Mac, in the existing vault:
 
-- `origin` не меняется;
-- **`autoPullInterval: 0` → `1`** — без этого изменения схема встанет так же, как в январе.
-  Это единственное обязательное изменение настроек на маке;
-- `pullBeforePush: true` и `syncMethod: merge` остаются как есть;
-- `autoSaveInterval: 5` можно оставить: бот и владелец пишут в непересекающиеся наборы
-  файлов (раздел 5), поэтому автокоммит мака больше не создаёт конфликтов.
+- `origin` does not change;
+- **`autoPullInterval: 0` → `1`** — without this change the setup will fail the same
+  way it did in January. This is the only mandatory settings change on the Mac;
+- `pullBeforePush: true` and `syncMethod: merge` stay as they are;
+- `autoSaveInterval: 5` can stay: the bot and the owner write to non-overlapping sets
+  of files (section 5), so the Mac's autocommit no longer creates conflicts.
 
-### Почему эта топология теперь работает
+### Why this topology works now
 
-Та же схема в январе умерла, и важно понимать, что именно изменилось. Сломала её не
-сама по себе общая точка на GitHub, а два фактора вместе: отсутствие автопула на маке
-и то, что бот и владелец могли трогать одни и те же файлы. Автопул включается здесь,
-пересечение по файлам устранено инвариантом из раздела 5. Каждого из двух исправлений
-по отдельности недостаточно, вместе они закрывают проблему.
+The same setup died in January, and it matters to understand exactly what has changed.
+It was broken not by the shared point on GitHub as such, but by two factors together:
+the absence of autopull on the Mac and the fact that the bot and the owner could touch
+the same files. Autopull is enabled here, and the overlap in files is eliminated by the
+invariant from section 5. Neither fix is sufficient alone; together they close the
+problem.
 
-### Порядок операций бота при пуше
+### The bot's order of operations on push
 
-Все шаги — под одним процессным локом, бот никогда не пушит параллельно сам с собой:
+All steps happen under a single process lock; the bot never pushes concurrently with
+itself:
 
 1. `git fetch origin main`;
-2. `git merge --ff-only origin/main` — должен проходить всегда, так как бот не меняет
-   существующие файлы. Если не прошёл, это сигнал нарушенного инварианта:
-   бот не разрешает конфликт сам, переводит сообщение в `failed`, пишет владельцу
-   и останавливает пуши до вмешательства;
-3. `git add <конкретный файл>` — никогда `git add -A`;
+2. `git merge --ff-only origin/main` — this must always succeed, since the bot does not
+   change existing files. If it does not, that is a signal that the invariant has been
+   violated: the bot does not resolve the conflict itself, moves the message to
+   `failed`, writes to the owner and stops pushing until someone intervenes;
+3. `git add <specific file>` — never `git add -A`;
 4. `git commit`;
-5. `git push origin main`, при неудаче — ретраи с backoff (раздел 9).
+5. `git push origin main`, and on failure, retries with backoff (section 9).
 
-## 9. Обработка отказов
+## 9. Failure handling
 
-| Отказ | Поведение |
+| Failure | Behavior |
 |---|---|
-| OpenAI ASR недоступен или вернул ошибку | запись сохранена вне vault, состояние остаётся `received`, ретраи с backoff, бот отвечает «аудио сохранено, расшифровка отложена»; только после N неудач создаётся заметка с `asr_failed: true` и ответом «не удалась» |
-| OpenAI LLM недоступен | заметка создаётся с детерминированным заголовком и детерминированными ссылками; обогащение не догоняет и не повторяется — добавить связи в готовую заметку значило бы её отредактировать, что запрещено инвариантом раздела 6. Отсутствие обогащения ничего не ломает |
-| `git push` не прошёл | коммит остался локально, ретраи с backoff; бот отвечает «сохранено, синк отложен», а не рисует галочку |
-| Telegram недоступен | aiogram ретраит; состояние в SQLite не даёт обработать сообщение дважды |
-| Аудио больше лимита | Telegram Bot API не даёт боту скачать файл больше 20 МБ, лимит загрузки в OpenAI — 25 МБ (оба подтверждены по документации вендоров 01.12.2026). Запись длиннее 30 минут отклоняется сразу, с запасом под оба предела; остальное режется на фрагменты с перекрытием и уходит по одному. Молча обрезать запрещено |
-| Процесс убит | systemd `Restart=always`; при старте все записи не в `committed` доигрываются |
-| Диск заполнен | проверка свободного места перед записью; при нехватке состояние `failed` с внятной ошибкой в ответе |
+| OpenAI ASR is unavailable or returned an error | the recording is saved outside the vault, the state stays `received`, retries with backoff, the bot replies "audio saved, transcription deferred"; only after N failures is a note created with `asr_failed: true` and the reply "failed" |
+| OpenAI LLM is unavailable | the note is created with a deterministic title and deterministic links; enrichment does not catch up and is not repeated — adding links to a finished note would mean editing it, which the invariant of section 6 forbids. The absence of enrichment breaks nothing |
+| `git push` failed | the commit stays local, retries with backoff; the bot replies "saved, sync deferred" rather than drawing a checkmark |
+| Telegram is unavailable | aiogram retries; the state in SQLite prevents a message from being processed twice |
+| Audio over the limit | the Telegram Bot API does not let the bot download a file larger than 20 MB, and the upload limit to OpenAI is 25 MB (both confirmed against vendor documentation on 01.12.2026). A recording longer than 30 minutes is rejected immediately, leaving a margin under both limits; anything shorter is cut into overlapping fragments and sent one at a time. Silent truncation is forbidden |
+| Process killed | systemd `Restart=always`; on startup all records not in `committed` are replayed |
+| Disk full | free space is checked before writing; if there is not enough, the state becomes `failed` with a clear error in the reply |
 
-systemd-юнит: `Restart=always`, `RestartSec=5`, логи в journald.
+The systemd unit: `Restart=always`, `RestartSec=5`, logs to journald.
 
-## 10. Приватность
+## 10. Privacy
 
-Наружу уходят: аудио голосовых сообщений (неизбежно для облачного ASR), полный
-транскрипт в LLM-слой и сами заметки в приватный репозиторий GitHub. Полный транскрипт
-отправляется сознательно — семантические связи требуют всего контекста.
+What leaves the machine: the audio of voice messages (unavoidable with cloud ASR), the
+full transcript to the LLM layer, and the notes themselves to the private GitHub
+repository. The full transcript is sent deliberately — semantic links need all of the
+context.
 
-Токен бота и ключ OpenAI — в `.env`, вне git, права `0600`. Бот обслуживает только
-whitelist `tg_chat_id`, остальные сообщения игнорируются.
+The bot token and the OpenAI key are in `.env`, outside git, with `0600` permissions.
+The bot serves only a whitelist of `tg_chat_id` values; all other messages are ignored.
 
-**Фильтрация секретов в ответах бота — best-effort, а не гарантия.** Известные
-владельцу секреты (токен бота и ключ OpenAI) вырезаются из текста ошибки **до**
-обрезки до 300 символов, поэтому разрыв на границе обрезки их не пропускает.
-Дополнительно вырезаются креды вида `://user:pass@`.
+**Filtering secrets in the bot's replies is best-effort, not a guarantee.** Secrets
+known to the owner (the bot token and the OpenAI key) are stripped from the error text
+**before** it is truncated to 300 characters, so a break at the truncation boundary
+does not let them through. Credentials of the form `://user:pass@` are stripped as
+well.
 
-Сквозь фильтр по-прежнему проходят: секрет в URL-кодировке; пароль, содержащий
-`@` или `/` (шаблон останавливается на первом из них); секреты в query-строке
-или в заголовках; и любой секрет, которого нет в списке известных. Гнаться за
-полным покрытием регулярками — бесконечная гонка, поэтому ограничение принято
-сознательно: ответы уходят только в чаты из whitelist, то есть максимум владельцу
-видно до 300 символов вывода git. В логах текст проходит через отдельный
-редактор, а в поле `last_error` базы сохраняется неотредактированным.
+Still getting through the filter: a URL-encoded secret; a password containing `@` or
+`/` (the pattern stops at the first of them); secrets in a query string or in headers;
+and any secret that is not on the known list. Chasing full coverage with regular
+expressions is an endless race, so the limitation is accepted deliberately: replies go
+only to whitelisted chats, which means that at most the owner sees up to 300 characters
+of git output. In the logs the text passes through a separate redactor, while the
+`last_error` field in the database keeps it unredacted.
 
-**Известное отступление от хорошей практики, оставлено сознательно.** Pi ходит в GitHub
-личным ключом владельца, а не ключом, выданным только этому репозиторию,
-то есть процесс бота технически имеет доступ ко всем репозиториям аккаунта, а не только
-к репозиторию заметок. Правильнее завести deploy key с правом записи, привязанный
-к репозиторию заметок. Это не блокирует реализацию и делается в любой момент
-заменой `IdentityFile` в `~/.ssh/config`, но зафиксировать стоит.
+**A known departure from good practice, left in place deliberately.** The Pi
+reaches GitHub with the owner's personal key rather than a key issued only for this
+repository, so the bot process technically has access to all of the account's
+repositories, not just the notes repository. The right thing is to create a deploy key
+with write access tied to the notes repository. This does not block implementation and
+can be done at any time by replacing the `IdentityFile` in `~/.ssh/config`, but it is
+worth recording.
 
-## 11. Тесты
+## 11. Tests
 
-- **Golden-файлы на `notes/`:** имена файлов, отсутствие двойного `.md`, корректность
-  frontmatter, коллизии имён, недопустимые символы в slug.
-- **`index/` на русской морфологии:** падежи, транслитерация, алиасы, регистр,
-  отсутствие ложных срабатываний на подстроках.
-- **Идемпотентность:** один и тот же апдейт дважды → ровно одна заметка.
-- **Краш-резюме:** процесс убивается между каждой парой состояний → после перезапуска
-  ровно одна заметка, аудио не потеряно.
-- **Валидация ссылок:** подсунуть в `enrich` ответ с несуществующими ссылками →
-  все отброшены, заметка корректна.
-- **Бюджет и порог:** 10 заметок с одним концептом → `Concepts/` создан один раз,
-  на втором упоминании.
-- **Отказы:** замоканные 429/500/timeout от OpenAI → заметка всё равно создана.
+- **Golden files for `notes/`:** file names, no double `.md`, correct frontmatter, name
+  collisions, forbidden characters in the slug.
+- **`index/` on Russian morphology:** cases, transliteration, aliases, letter case, no
+  false positives on substrings.
+- **Idempotency:** the same update twice → exactly one note.
+- **Crash resume:** the process is killed between every pair of states → after restart
+  exactly one note, and the audio is not lost.
+- **Link validation:** feed `enrich` a response with nonexistent links → all are
+  discarded, and the note is correct.
+- **Budget and threshold:** 10 notes with the same concept → `Concepts/` is created
+  once, on the second mention.
+- **Failures:** mocked 429/500/timeout from OpenAI → the note is still created.
 
-## 12. Фазы
+## 12. Phases
 
-1. **Текст → заметка.** `store`, `index`, `notes`, `vaultgit`, `tgbot`, systemd.
-   Без ASR и без LLM: заголовок из первой фразы, ссылки детерминированные.
-   Проверяемо end-to-end, закрывает критерий 1.
-2. **Голос.** `asr/` на `gpt-transcribe`, скачивание и конвертация, разбиение длинного.
-3. **LLM-обогащение.** `enrich/`, валидация, бюджет, порог концептов, MOC.
-4. **Кнопки.** Переименовать, переместить в `Ideas`/`Tasks`/`Journal`, принять
-   предложенную связь, удалить, перегенерировать.
-5. **Локальный fallback.** Parakeet TDT 0.6B v3 за тем же интерфейсом `asr/`,
-   авто-апгрейд расшифровки по `note_hash`.
+1. **Text → note.** `store`, `index`, `notes`, `vaultgit`, `tgbot`, systemd.
+   No ASR and no LLM: the title comes from the first phrase, links are deterministic.
+   Verifiable end-to-end, and closes criterion 1.
+2. **Voice.** `asr/` on `gpt-transcribe`, download and conversion, splitting of long
+   recordings.
+3. **LLM enrichment.** `enrich/`, validation, budget, concept threshold, MOC.
+4. **Buttons.** Rename, move to `Ideas`/`Tasks`/`Journal`, accept a suggested link,
+   delete, regenerate.
+5. **Local fallback.** Parakeet TDT 0.6B v3 behind the same `asr/` interface,
+   automatic transcript upgrade by `note_hash`.
 
-## 13. Риски и непроверенное
+## 13. Risks and unverified items
 
-- **Цена и доступность `gpt-transcribe` подтверждены** по страницам вендора 01.12.2026:
-  $0.0045 за минуту звука, модель рекомендована для файлов и в списке отключаемых не
-  значится; `whisper-1` и `gpt-4o-transcribe` отключаются 26.02.2027. Непроверенным
-  остаётся расход на LLM-обогащение (~$0.25/1M входных и ~$2/1M выходных токенов по
-  сторонним трекерам): оценка $1–4 в месяц при ~20 заметках в день держится на них.
-  Сведённая таблица внешних пределов и зависящих от них констант — в `docs/deploy.md`.
-- **WER измерялся на публичных датасетах, не на голосе владельца и не на его микрофоне.**
-  Спонтанная речь podlodka близка к целевому кейсу, но это не он. Регрессионный стенд
-  на Pi (`~/asr-bench`, 28 сэмплов с эталонами) сохранён и переиспользуется.
-- **Качество `gpt-transcribe` на русском взято из независимого бенчмарка**
-  (TypeWhisper PR #5), не из собственного замера: ключа OpenAI на момент дизайна не было.
-  Первые реальные голосовые стоит прогнать и зафиксировать факт.
-- Авторы бенчмарка TypeWhisper отмечают, что пересечение обучающих данных GigaAM
-  с тестовыми наборами исключить нельзя; для выбранного решения это уже не важно.
-- Поведение стеммера на техническом сленге и транслите не проверено; покрывается
-  тестами из раздела 11 по мере появления реальных примеров. Стемминг грубее
-  лемматизации и может не свести сильно нерегулярные формы — если это проявится,
-  лечится добавлением `aliases` в заметку.
-- **Версия Python на машине разработки и в проде различается:** 3.15.2 на маке,
-  3.13.5 на Pi. Целевая — 3.13. Прогон тестов на Pi обязателен в каждой задаче,
-  затрагивающей код, иначе несовместимость всплывёт только в проде.
-- **GitHub — третья внешняя зависимость** в дополнение к Telegram и OpenAI, и именно
-  в этой точке схема умерла в январе. Риск принят, смягчён автопулом на маке,
-  инвариантом «бот не редактирует существующие файлы» и `--ff-only` с остановкой пушей
-  при нарушении инварианта (раздел 8). Отказ GitHub не теряет заметки: они остаются
-  закоммиченными в клоне на Pi и уедут при следующем успешном пуше.
-- **Конвейер работает синхронно в потоке цикла событий, и это ограничивает доступность.**
-  Решение сознательное (раздел 4): соединение SQLite привязано к потоку, а у конвейера
-  нет лока, поэтому вынос работы в другой поток потребовал бы либо отказа от проверки
-  потока (молча включает настоящую конкуренцию над состоянием), либо отдельного
-  воркера со своим соединением. Пока бот один и пользователь один, цена — бот не
-  отвечает, пока идёт долгий push или распознавание. Это смягчено таймаутами на каждом
-  вызове и общим сроком распознавания, но не устранено: по-настоящему лечится одним
-  рабочим потоком с собственным соединением к базе, и это работа фазы 3, а не заплатка.
-- **Схема SQLite создаётся через `CREATE TABLE IF NOT EXISTS` и не умеет миграций.**
-  Пока это безопасно: база создаётся с нуля при первом запуске и нигде не развёрнута.
-  Но любое последующее изменение схемы на работающем боте потребует явной миграции —
-  добавленная колонка в уже существующий файл базы сама не появится. Зафиксировано,
-  чтобы это не выяснилось в проде.
-- Приватность репозитория проверена один раз, 2026-11-30. Если он когда-нибудь станет
-  публичным, туда немедленно утекут все заметки целиком. Стоит держать в голове при
-  любых манипуляциях с настройками репозитория.
+- **The price and availability of `gpt-transcribe` are confirmed** against vendor pages
+  on 01.12.2026: $0.0045 per minute of audio, the model is recommended for files and is
+  not on the list of models being shut down; `whisper-1` and `gpt-4o-transcribe` are
+  shut down on 26.02.2027. What remains unverified is the cost of LLM enrichment
+  (~$0.25/1M input and ~$2/1M output tokens according to third-party trackers): the
+  estimate of $1–4 a month at ~20 notes a day rests on those figures. A consolidated
+  table of external limits and the constants that depend on them is in
+  `docs/deploy.md`.
+- **WER was measured on public datasets, not on the owner's voice or microphone.**
+  The spontaneous speech of podlodka is close to the target case, but it is not the
+  target case. The regression bench on the Pi (`~/asr-bench`, 28 samples with
+  references) has been kept and is reused.
+- **The quality of `gpt-transcribe` on Russian is taken from an independent benchmark**
+  (TypeWhisper PR #5), not from our own measurement: there was no OpenAI key at design
+  time. The first real voice messages should be run through and the result recorded.
+- The authors of the TypeWhisper benchmark note that an overlap between GigaAM's
+  training data and the test sets cannot be ruled out; for the chosen solution this no
+  longer matters.
+- The stemmer's behavior on technical slang and transliteration has not been verified;
+  it is covered by the tests from section 11 as real examples appear. Stemming is
+  coarser than lemmatization and may fail to collapse strongly irregular forms — if
+  that shows up, it is cured by adding `aliases` to the note.
+- **The Python version differs between the development machine and production:** 3.15.2
+  on the Mac, 3.13.5 on the Pi. The target is 3.13. Running the tests on the Pi is
+  mandatory in every task that touches code, otherwise an incompatibility will surface
+  only in production.
+- **GitHub is the third external dependency**, in addition to Telegram and OpenAI, and
+  it is at exactly this point that the setup died in January. The risk is accepted and
+  mitigated by autopull on the Mac, by the invariant "the bot does not edit existing
+  files", and by `--ff-only` with a stop on pushes when the invariant is violated
+  (section 8). A GitHub outage does not lose notes: they stay committed in the clone on
+  the Pi and go out on the next successful push.
+- **The pipeline runs synchronously on the event-loop thread, and this limits
+  availability.** The decision is deliberate (section 4): the SQLite connection is bound
+  to its thread and the pipeline has no lock, so moving the work to another thread would
+  require either giving up the thread check (which silently enables real concurrency
+  over the state) or a separate worker with its own connection. As long as there is one
+  bot and one user, the cost is that the bot does not respond while a long push or
+  recognition is in progress. This is mitigated by timeouts on every call and an overall
+  deadline for recognition, but not eliminated: the real cure is a single worker thread
+  with its own database connection, and that is phase 3 work, not a patch.
+- **The SQLite schema is created with `CREATE TABLE IF NOT EXISTS` and cannot migrate.**
+  For now this is safe: the database is created from scratch on first run and is not
+  deployed anywhere. But any later schema change on a running bot will require an
+  explicit migration — a column added to an already existing database file will not
+  appear by itself. Recorded so that this is not discovered in production.
+- The privacy of the repository was verified once, on 2026-11-30. If it ever becomes
+  public, all the notes will leak out in full at once. Worth keeping in mind during any
+  manipulation of the repository settings.
 
-## Приложение А. Замеры ASR на Raspberry Pi 5
+## Appendix A. ASR measurements on the Raspberry Pi 5
 
-Все модели — int8 ONNX через `onnx-asr 0.12.0`. 28 сэмплов, сведено по группам.
-RTFx — отношение длительности аудио ко времени счёта, больше — быстрее.
+All models are int8 ONNX via `onnx-asr 0.12.0`. 28 samples, summarized by group.
+RTFx is the ratio of audio duration to compute time; higher is faster.
 
-| модель | производитель | RAM peak | RTFx спонт. | RU спонт. WER | RU Golos WER | EN WER |
+| model | vendor | RAM peak | RTFx spont. | RU spont. WER | RU Golos WER | EN WER |
 |---|---|---|---|---|---|---|
-| gigaam-v3-e2e-ctc | Сбер (исключён) | 659 МБ | 11.1 | 0.035 | 0.160\* | 0.669 |
-| gigaam-v3-ctc | Сбер (исключён) | ~510 МБ | 10.4 | 0.070 | 0.017 | 1.000 |
-| gigaam-multilingual-ctc | Сбер (исключён) | 783 МБ | 5.4 | 0.054 | 0.067 | 0.073 |
-| **parakeet-tdt-0.6b-v3** | Nvidia | 1504 МБ | 7.6 | **0.099** | 0.000 | **0.014** |
-| canary-1b-v2 (lang=ru) | Nvidia | 2085 МБ | 1.7 | 0.109 | 0.167 | 0.024 |
-| fastconformer-ru-ctc | Nvidia | — | 26.4 | 0.166 | 0.033 | только RU |
-| fastconformer-ru-rnnt | Nvidia | — | 17.4 | 0.155 | 0.083 | только RU |
+| gigaam-v3-e2e-ctc | Sber (excluded) | 659 MB | 11.1 | 0.035 | 0.160\* | 0.669 |
+| gigaam-v3-ctc | Sber (excluded) | ~510 MB | 10.4 | 0.070 | 0.017 | 1.000 |
+| gigaam-multilingual-ctc | Sber (excluded) | 783 MB | 5.4 | 0.054 | 0.067 | 0.073 |
+| **parakeet-tdt-0.6b-v3** | Nvidia | 1504 MB | 7.6 | **0.099** | 0.000 | **0.014** |
+| canary-1b-v2 (lang=ru) | Nvidia | 2085 MB | 1.7 | 0.109 | 0.167 | 0.024 |
+| fastconformer-ru-ctc | Nvidia | — | 26.4 | 0.166 | 0.033 | RU only |
+| fastconformer-ru-rnnt | Nvidia | — | 17.4 | 0.155 | 0.083 | RU only |
 | whisper-base | OpenAI | — | 3.0 | 0.294 | 0.493 | 0.091 |
 
-\* WER по Golos у E2E-моделей завышен искусственно: эталон «шестьдесят тысяч тенге»,
-модель пишет «60 тысяч тенге». Нормализация цифр для русского не реализована.
+\* The Golos WER for the E2E models is artificially inflated: the reference is
+«шестьдесят тысяч тенге» spelled out in words, while the model writes «60 тысяч
+тенге». Number normalization is not implemented for Russian.
 
-Замеченное попутно: `canary-1b-v2` без параметра `language` **переводит** русскую речь
-на английский вместо транскрибации (WER > 1.0). Если модель когда-нибудь вернётся
-в рассмотрение, язык указывать обязательно.
+Noted along the way: `canary-1b-v2` without the `language` parameter **translates**
+Russian speech into English instead of transcribing it (WER > 1.0). If the model ever
+comes back under consideration, the language must be specified.
 
-Сэмплы: `bond005/sberdevices_golos_10h_crowd` (10), `bond005/podlodka_speech` (8),
-`hf-internal-testing/librispeech_asr_dummy` (10). Нормализация WER: приведение к нижнему
-регистру, `ё`→`е`, снятие пунктуации, словный Левенштейн.
+Samples: `bond005/sberdevices_golos_10h_crowd` (10), `bond005/podlodka_speech` (8),
+`hf-internal-testing/librispeech_asr_dummy` (10). WER normalization: lowercasing,
+`ё`→`е`, stripping punctuation, word-level Levenshtein.
 
-## Приложение Б. Целевое железо
+## Appendix B. Target hardware
 
-Raspberry Pi 5 Model B Rev 1.1, 8 ГБ RAM, 4×Cortex-A76 @2.4 ГГц, Debian GNU/Linux 13
-(trixie), aarch64, ядро 6.18.34. SD 58 ГБ (36 свободно), USB-HDD 466 ГБ на
-отдельной точке монтирования. Температура 48 °C, троттлинга нет, аптайм 40 суток.
+Raspberry Pi 5 Model B Rev 1.1, 8 GB RAM, 4×Cortex-A76 @2.4 GHz, Debian GNU/Linux 13
+(trixie), aarch64, kernel 6.18.34. SD card 58 GB (36 free), a 466 GB USB HDD on a
+separate mount point. Temperature 48 °C, no throttling, uptime 40 days.
 
-Есть: `python3.13`, `ffmpeg 7.1.4`, `git 2.47.3`, `gcc 14.2`, `cmake 3.31`.
-Нет: docker, rust, ollama, uv. AI-ускорителя нет.
-`pip` требует venv (`EXTERNALLY-MANAGED`). Governor `ondemand` — для latency имеет смысл
-`performance`.
+Present: `python3.13`, `ffmpeg 7.1.4`, `git 2.47.3`, `gcc 14.2`, `cmake 3.31`.
+Absent: docker, rust, ollama, uv. No AI accelerator.
+`pip` requires a venv (`EXTERNALLY-MANAGED`). The `ondemand` governor — for latency,
+`performance` makes sense.
 
-Память под нагрузкой: из 7.9 ГБ занято ~3.5, доступно ~4.4, zram-своп 1.3 из 2 ГБ.
-Потребители — посторонние долгоживущие процессы (~3 ГБ) и браузер в графической сессии.
-Для бота на облачном ASR это не ограничение: ожидаемое потребление порядка 100 МБ.
+Memory under load: of 7.9 GB, ~3.5 is used and ~4.4 is available, with 1.3 of 2 GB of
+zram swap in use. The consumers are unrelated long-running processes (~3 GB) and a
+browser in the graphical session. For a bot on cloud ASR this is not a constraint: the
+expected consumption is on the order of 100 MB.

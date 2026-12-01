@@ -215,7 +215,7 @@ async def test_resume_loop_stays_silent_about_messages_still_in_flight() -> None
         attempts=10,
         needs_alert=True,
     )
-    # Ещё не доигранное сообщение молчит: обработчик о нём уже ответил.
+    # A message that has not finished playing stays silent: the handler already replied to it.
     quiet = Result(note_rel=None, state=State.NOTED, error="x", chat_id=1, message_id=8)
     seen = asyncio.Event()
     notify = AsyncMock(side_effect=lambda _r: seen.set())
@@ -639,7 +639,7 @@ def test_reply_on_asr_failure_says_the_recording_is_kept_but_not_in_the_note() -
     assert "Inbox/v.md" in text
     assert "запись сохранена" in lowered
     assert "расшифров" in lowered
-    # Вложения в заметке нет, обещать его нельзя.
+    # The note has no attachment, so it must not promise one.
     assert "в заметке" in lowered
     assert "аудио сохранено в заметке" not in lowered
 
@@ -697,16 +697,17 @@ async def test_resume_loop_reports_a_recovered_message_to_its_chat() -> None:
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
-    # О доигранном сообщении говорим, о том, что ещё в работе, — молчим.
+    # We report on a message that has finished playing and stay silent about one still
+    # in progress.
     assert all(call.args[0] is done for call in notify.await_args_list)
 
 
 async def test_drain_pass_delivers_a_one_shot_alert() -> None:
-    """Поводы одноразовые, поэтому проход обязан их отдать, а не сосчитать.
+    """The reasons are one-shot, so the pass must hand them over, not just count them.
 
-    ``needs_alert`` поднимается ровно один раз на сообщение, а FAILED необратим:
-    проход, который разберёт итоги молча, лишает владельца единственного шанса
-    узнать, что сообщение не доиграется никогда.
+    ``needs_alert`` is raised exactly once per message, and FAILED is irreversible: a pass
+    that processes the outcomes silently deprives the owner of the only chance to learn
+    that the message will never finish playing.
     """
     alert = Result(note_rel=None, state=State.FAILED, chat_id=1, message_id=7, needs_alert=True)
     quiet = Result(note_rel="Inbox/b.md", state=State.NOTED, chat_id=1, message_id=8)
@@ -725,10 +726,9 @@ async def test_drain_pass_survives_a_failing_notification() -> None:
 async def test_startup_pass_goes_through_the_same_delivery(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Первый проход после падения — тот, где отказ наиболее вероятен.
+    """The first pass after a crash is the one where a failure is most likely.
 
-    Его итоги раньше суммировались и выбрасывались: оповещение, потерянное
-    здесь, не повторялось никогда.
+    Its outcomes used to be summed and discarded: an alert lost here was never repeated.
     """
     alert = Result(note_rel=None, state=State.FAILED, chat_id=1, message_id=7, needs_alert=True)
     drained: list[list[Result]] = []

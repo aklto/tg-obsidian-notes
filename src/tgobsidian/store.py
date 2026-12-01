@@ -1,21 +1,22 @@
-"""SQLite-очередь: идемпотентность, переходы состояний, счётчики.
+"""SQLite queue: idempotency, state transitions, counters.
 
-Каждое входящее сообщение сразу попадает в SQLite, до любой обработки, поэтому
-убитый процесс продолжает работу после последнего достигнутого состояния; повторный
-апдейт Telegram не создаёт вторую заметку.
+Every incoming message goes into SQLite immediately, before any processing, so a
+killed process resumes from the last state it reached; a repeated Telegram update
+does not create a second note.
 
-Неочевидные решения:
-- первичный ключ (chat_id, message_id) и INSERT OR IGNORE дают
-  идемпотентность: add_message возвращает False на повторе и ничего не меняет;
-- isolation_level=None (autocommit), WAL и synchronous=FULL: каждый переход
-  состояния фиксируется на диске отдельно и переживает аварийное завершение;
-- время хранится ISO-строкой уже в локальной зоне, объекты datetime в запросы не
-  передаются (встроенные адаптеры sqlite3 для datetime объявлены устаревшими).
-  Локальная зона, а не UTC, потому что из этой строки собирается имя файла заметки:
-  при хранении в UTC имя зависело бы от зоны процесса на момент чтения, и повторная
-  запись в другой зоне дала бы второй файл на то же сообщение;
-- set_state отклоняет неизвестные имена полей ValueError, чтобы опечатка не
-  превращалась в молчаливую потерю записи.
+Non-obvious decisions:
+- the primary key (chat_id, message_id) plus INSERT OR IGNORE give idempotency:
+  add_message returns False on a repeat and changes nothing;
+- isolation_level=None (autocommit), WAL and synchronous=FULL: every state
+  transition is committed to disk on its own and survives an abrupt shutdown;
+- time is stored as an ISO string already in the local zone, and datetime objects
+  are never passed into queries (the built-in sqlite3 datetime adapters are
+  deprecated). The local zone rather than UTC, because the note's file name is built
+  from this string: stored in UTC, the name would depend on the process's zone at
+  read time, and a repeated write in a different zone would produce a second file for
+  the same message;
+- set_state rejects unknown field names with ValueError, so a typo cannot turn into
+  a silently lost write.
 """
 
 from __future__ import annotations
@@ -120,7 +121,7 @@ class Store:
         audio_path: str | None = None,
         forwarded_from: str | None = None,
     ) -> bool:
-        """True — сообщение принято впервые. False — уже есть, ничего не меняем."""
+        """True if the message is new; False if it already exists (nothing is changed)."""
         cur = self._conn.execute(
             "INSERT OR IGNORE INTO messages "
             "(chat_id, message_id, state, received_at, transcript, audio_path, forwarded_from) "
@@ -145,11 +146,11 @@ class Store:
         return self._row_to_message(row) if row else None
 
     def set_state(self, chat_id: int, message_id: int, state: State, **updates: object) -> None:
-        """Переводит сообщение в новое состояние.
+        """Moves a message to a new state.
 
-        Поднимает ValueError на неизвестное поле и LookupError, если строки нет:
-        молча потерянный переход состояния недопустим в модуле, смысл которого —
-        переживать аварийную остановку.
+        Raises ValueError on an unknown field and LookupError if there is no such
+        row: a silently lost state transition is unacceptable in a module whose whole
+        point is to survive an abrupt stop.
         """
         unknown = set(updates) - _UPDATABLE
         if unknown:
@@ -183,15 +184,15 @@ class Store:
         return int(row["mentions"])
 
     def concept_names(self, limit: int | None = None) -> list[str]:
-        """Имена известных концептов, самые упоминаемые первыми.
+        """Names of known concepts, most-mentioned first.
 
-        Порядок по числу упоминаний, а не по алфавиту: список уезжает в промпт, и при
-        срезе туда должны попадать концепты, которые действительно в ходу, а не те,
-        чьё имя начинается с буквы «А».
+        Ordered by mention count rather than alphabetically: the list goes into the
+        prompt, and when it is truncated it should keep the concepts that are really
+        in use, not the ones whose names happen to start with "А".
         """
-        # created_at перед name: свежему концепту нужно второе упоминание, чтобы
-        # стать файлом, а при алфавитном тай-брейке он выпадал из промпта и не
-        # получал его никогда, если имя позднее по алфавиту.
+        # created_at before name: a fresh concept needs a second mention to become a
+        # file, and with an alphabetical tie-break it would fall out of the prompt and
+        # never get that mention if its name sorts late in the alphabet.
         sql = "SELECT name FROM concepts ORDER BY mentions DESC, created_at DESC, name"
         params: tuple[int, ...] = ()
         if limit is not None:

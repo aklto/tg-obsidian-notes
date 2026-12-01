@@ -1,13 +1,14 @@
-"""Обогащение заметки через LLM. Модель спрятана за интерфейсом Enricher.
+"""Enriching a note via an LLM. The model is hidden behind the Enricher interface.
 
-Модуль не знает про файлы, git, индекс и Store: на вход транскрипт и два списка
-строк, на выход три поля. Осмысленность он не проверяет — проверка по реальному
-индексу живёт в pipeline, потому что требует индекса и Store, а этот модуль обязан
-остаться заменяемым и тестируемым без них.
+The module knows nothing about files, git, the index or the Store: the input is a
+transcript and two lists of strings, the output is three fields. It does not check
+whether the values make sense: validation against the real index lives in pipeline,
+because it needs the index and the Store, and this module must stay replaceable and
+testable without them.
 
-Наружу выходит только EnrichError: таймаут, сетевая ошибка, не-JSON, ответ не по
-схеме и пустой ответ приходят одним типом. Вызывающая сторона обязана трактовать его
-как «обогащения не будет», а не как «заметки не будет».
+Only EnrichError escapes: a timeout, a network error, non-JSON, a response that does not
+match the schema, and an empty response all arrive as one type. The caller must treat it
+as "there will be no enrichment", not as "there will be no note".
 """
 
 from __future__ import annotations
@@ -17,10 +18,10 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Protocol, cast
 
-# Транскрипт подаётся как данные отдельным сообщением роли user, а правила — в
-# system. Последний абзац нужен потому, что голосовое может содержать текст,
-# похожий на указание: схема ответа ограничивает ущерб, но полагаться только на
-# неё не стоит.
+# The transcript is supplied as data in a separate message with the user role, while
+# the rules go in system. The last paragraph is needed because a voice message may
+# contain text that looks like an instruction: the response schema limits the damage,
+# but relying on it alone is not wise.
 _SYSTEM_PROMPT = """Ты обрабатываешь заметку из личного дневника. Тебе дают \
 расшифровку сообщения, список имён существующих заметок и список известных концептов.
 
@@ -71,16 +72,16 @@ class Enrichment:
 
 
 class EnrichError(RuntimeError):
-    """Обогатить не удалось. Заметка при этом создаётся без обогащения."""
+    """Enrichment failed. The note is still created, without enrichment."""
 
 
 class Enricher(Protocol):
-    """Возвращает то, что сказала модель, проверив только форму ответа.
+    """Returns what the model said, having checked only the shape of the response.
 
-    Значения сырые: заголовок может быть пустым или огромным, в списках могут быть
-    пустые строки и дубликаты, а имя концепта — любым, кроме нарушающего схему.
-    Нормализация и проверка по индексу — забота вызывающей стороны. Полагаться на
-    осмысленность этих значений нельзя.
+    The values are raw: the title may be empty or huge, the lists may contain empty
+    strings and duplicates, and a concept name may be anything that does not violate
+    the schema. Normalization and checking against the index are the caller's job. The
+    values must not be relied on to make sense.
     """
 
     def enrich(
@@ -109,7 +110,7 @@ class _Chat(Protocol):
 
 
 class _Client(Protocol):
-    """Та часть openai.OpenAI, которой мы пользуемся."""
+    """The part of openai.OpenAI that we use."""
 
     chat: _Chat
 
@@ -129,9 +130,10 @@ class OpenAiEnricher:
         else:
             from openai import OpenAI
 
-            # Повторов ноль, таймаут явный: вызов идёт синхронно в потоке цикла
-            # событий, и повторы SDK умножили бы паузу в приёме сообщений. Решение
-            # «одна попытка, без ретраев» принято в спеке, раздел 2.
+            # Zero retries, explicit timeout: the call runs synchronously in the
+            # event-loop thread, and SDK retries would multiply the pause in message
+            # intake. The decision "one attempt, no retries" was made in the spec,
+            # section 2.
             self._client = cast(
                 "_Client",
                 OpenAI(api_key=api_key, timeout=timeout_s, max_retries=0),
@@ -140,17 +142,19 @@ class OpenAiEnricher:
     def enrich(
         self, transcript: str, candidates: Sequence[str], concepts: Sequence[str]
     ) -> Enrichment:
-        """Любой сбой превращается в EnrichError, включая ответ не по схеме.
+        """Any failure becomes an EnrichError, including a response that violates the schema.
 
-        Тип исходного исключения попадает в текст ошибки: вызывающая сторона пишет его
-        в журнал, и по нему отличима сломанная конфигурация (TypeError на неверном
-        параметре, 400 от модели без поддержки reasoning_effort) от недоступности
-        провайдера. Без этого обе выглядели бы как «модель не ответила».
+        The type of the original exception goes into the error text: the caller writes it
+        to the log, and it lets a broken configuration (a TypeError on a wrong parameter,
+        a 400 from a model that does not support reasoning_effort) be told apart from the
+        provider being unavailable. Without it both would look like "the model did not
+        answer".
 
-        В try входит всё, включая сборку запроса и разбор ответа: RecursionError от
-        json.loads на вложенном мусоре не подкласс ValueError, а AttributeError на
-        ответе без message вообще не ошибка разбора — и то, и другое вышло бы наружу
-        мимо EnrichError и обрушило обработку сообщения.
+        Everything goes inside the try, including building the request and parsing the
+        response: a RecursionError from json.loads on deeply nested garbage is not a
+        ValueError subclass, and an AttributeError on a response without message is not
+        a parsing error at all; either would escape past EnrichError and bring down the
+        handling of the message.
         """
         try:
             payload = json.dumps(
@@ -168,10 +172,10 @@ class OpenAiEnricher:
                     {"role": "user", "content": payload},
                 ],
                 response_format={"type": "json_schema", "json_schema": _SCHEMA},
-                # Именно reasoning_effort, а не reasoning: параметра reasoning в Chat
-                # Completions установленного SDK нет, и вызов с ним падал бы
-                # TypeError, который наш except превратил бы в EnrichError.
-                # Обогащение тогда молча не работало бы никогда.
+                # It must be reasoning_effort, not reasoning: the installed SDK's Chat
+                # Completions has no reasoning parameter, and a call with it would fail
+                # with a TypeError, which our except would turn into an EnrichError.
+                # Enrichment would then silently never work.
                 reasoning_effort="none",
             )
             choices = completion.choices
@@ -192,11 +196,11 @@ class OpenAiEnricher:
 
 
 def _shaped(data: dict[str, object]) -> Enrichment:
-    """Проверяет форму ответа, но не смысл значений.
+    """Checks the shape of the response, but not the meaning of the values.
 
-    Несовпадение формы — сбой, а не пустой результат. Иначе сломанная модель была бы
-    неотличима от модели, которая честно ничего не нашла: заметка молча выходила бы
-    без связей, и в журнале не осталось бы следа.
+    A shape mismatch is a failure, not an empty result. Otherwise a broken model would
+    be indistinguishable from one that honestly found nothing: the note would silently
+    come out without links, and the log would hold no trace of it.
     """
     missing = [key for key in ("title", "links", "new_concepts") if key not in data]
     if missing:
@@ -212,12 +216,12 @@ def _shaped(data: dict[str, object]) -> Enrichment:
 
 
 def _encodable(value: str, field: str) -> str:
-    """Строка, непригодная для UTF-8, непригодна и как ответ модели.
+    """A string that cannot be encoded as UTF-8 is not usable as a model response either.
 
-    json.loads принимает одиночные суррогаты, а sqlite и write_text падают на них
-    UnicodeEncodeError — это ValueError, не OSError, и в конвейере его не ловит
-    никто. Проверка здесь, потому что модуль отвечает за то, что отдаёт пригодные
-    строки, а не за то, что с ними потом делают.
+    json.loads accepts lone surrogates, while sqlite and write_text fail on them with
+    UnicodeEncodeError, which is a ValueError, not an OSError, and nothing in the
+    pipeline catches it. The check lives here because this module is responsible for
+    handing out usable strings, not for what is done with them afterwards.
     """
     try:
         value.encode("utf-8")

@@ -1,4 +1,4 @@
-"""Чтение и валидация окружения. Единственный источник настроек."""
+"""Reading and validating the environment. The single source of settings."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from pathlib import Path
 
 
 class ConfigError(RuntimeError):
-    """Окружение задано некорректно."""
+    """The environment is misconfigured."""
 
 
 @dataclass(frozen=True)
@@ -19,11 +19,12 @@ class Config:
     vault_path: Path
     db_path: Path
     openai_api_key: str | None = field(default=None, repr=False)
-    # Каталог записей. None означает «рядом с базой»; важно только то, что он
-    # вне vault: внутри его втянул бы в историю либо бот, либо автокоммит
-    # obsidian-git на маке, а решение владельца — аудио в репозиторий не коммитить.
+    # Recordings directory. None means "next to the database"; what matters is only
+    # that it is outside the vault: inside it, either the bot or the obsidian-git
+    # auto-commit on the Mac would pull it into history, and the owner has decided
+    # not to commit audio to the repository.
     audio_dir: Path | None = None
-    # Имя vault для ссылок obsidian://. None означает «как называется каталог клона».
+    # Vault name for obsidian:// links. None means "the name of the clone directory".
     vault_name: str | None = None
     inbox_dir: str = "Inbox"
     concepts_dir: str = "Concepts"
@@ -32,23 +33,23 @@ class Config:
     git_author_email: str = "bot@localhost"
     max_links_per_note: int = 5
     asr_model: str = "gpt-transcribe"
-    # Выбор модели и его обоснование — в спеке фазы 3, раздел 3. Цены и даты
-    # отключения здесь не дублируются: в коде они устареют молча.
+    # The model choice and its rationale are in the phase 3 spec, section 3. Prices
+    # and shutdown dates are not duplicated here: in code they would go stale silently.
     llm_model: str = "gpt-6-luna"
-    # Таймаут одной фазы HTTP, а не общее время вызова: httpx применяет его к
-    # connect, read, write и pool по отдельности, поэтому в худшем случае ожидание
-    # складывается. Реального потолка на весь вызов здесь нет — если он понадобится,
-    # его придётся ставить вызывающей стороне.
+    # Timeout of a single HTTP phase, not the total call time: httpx applies it to
+    # connect, read, write and pool separately, so in the worst case the waits add up.
+    # There is no real ceiling on the whole call here -- if one is needed, the caller
+    # will have to impose it.
     llm_timeout_s: float = 15.0
 
     @property
     def audio_path(self) -> Path:
-        """Каталог записей: заданный явно или подкаталог рядом с файлом базы."""
+        """Recordings directory: set explicitly, or a subdirectory next to the database file."""
         return self.audio_dir if self.audio_dir is not None else self.db_path.parent / "audio"
 
     @property
     def obsidian_vault_name(self) -> str:
-        """Имя vault, которое ждёт Obsidian на маке."""
+        """Vault name as Obsidian expects it on the Mac."""
         return self.vault_name or self.vault_path.name
 
 
@@ -77,16 +78,16 @@ def load_config(env: Mapping[str, str]) -> Config:
     api_key = (env.get("OPENAI_API_KEY") or "").strip() or None
     raw_audio = (env.get("AUDIO_DIR") or "").strip()
     vault_name = (env.get("VAULT_NAME") or "").strip() or None
-    # Значение по умолчанию берётся из поля Config, а не повторяется литералом:
-    # иначе два места разойдутся при первой же правке.
+    # The default comes from the Config field instead of being repeated as a literal:
+    # otherwise the two places would drift apart on the first edit.
     llm_model = (env.get("LLM_MODEL") or "").strip() or Config.llm_model
     raw_timeout = (env.get("LLM_TIMEOUT_S") or "").strip()
     try:
         llm_timeout = float(raw_timeout) if raw_timeout else Config.llm_timeout_s
     except ValueError as exc:
         raise ConfigError(f"LLM_TIMEOUT_S не число: {raw_timeout!r}") from exc
-    # isfinite обязателен: float("nan") <= 0 даёт False, то есть nan и inf прошли бы
-    # проверку на положительность и уехали в таймаут HTTP-клиента.
+    # isfinite is required: float("nan") <= 0 is False, so nan and inf would pass the
+    # positivity check and end up as the HTTP client's timeout.
     if not math.isfinite(llm_timeout) or llm_timeout <= 0:
         raise ConfigError(
             f"LLM_TIMEOUT_S должен быть положительным числом, получено {raw_timeout!r}"
@@ -110,8 +111,8 @@ def load_config(env: Mapping[str, str]) -> Config:
         llm_timeout_s=llm_timeout,
         max_links_per_note=max_links,
     )
-    # Проверка структурная, а не стилистическая: внутри vault запись рано или поздно
-    # окажется в истории репозитория заметок, и отменить это уже нельзя.
+    # The check is structural, not stylistic: sooner or later a recording inside the
+    # vault ends up in the notes repository's history, and that cannot be undone.
     if cfg.audio_path.resolve().is_relative_to(cfg.vault_path.resolve()):
         raise ConfigError(f"каталог записей внутри vault: {cfg.audio_path}")
     return cfg

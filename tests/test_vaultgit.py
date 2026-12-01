@@ -14,7 +14,7 @@ def run(cwd: Path, *args: str) -> str:
 
 @pytest.fixture()
 def repos(tmp_path: Path) -> tuple[Path, Path, Path]:
-    """bare origin + два клона: 'pi' (бот) и 'mac' (владелец)."""
+    """A bare origin plus two clones: 'pi' (the bot) and 'mac' (the owner)."""
     origin = tmp_path / "origin.git"
     subprocess.run(
         ["git", "init", "--bare", "-b", "main", str(origin)], check=True, capture_output=True
@@ -214,11 +214,11 @@ def test_describe_skips_config_prefix() -> None:
 
 
 def test_wrong_branch_is_a_halt_not_a_silent_success(repos: tuple[Path, Path, Path]) -> None:
-    """Худшая из поломок, и притом совершенно тихая.
+    """The worst kind of breakage, and a completely silent one.
 
-    Коммит ушёл бы в чужую ветку, ``push origin main`` ответил бы «Everything
-    up-to-date», origin/main остался бы предком HEAD — и владелец получал бы
-    «заметка сохранена» на заметки, которых в origin нет.
+    The commit would land on someone else's branch, ``push origin main`` would answer
+    "Everything up-to-date", origin/main would remain an ancestor of HEAD, and the owner
+    would get "note saved" for notes that are not in origin.
     """
     _, pi, _ = repos
     run(pi, "checkout", "-q", "-b", "experiment")
@@ -239,7 +239,7 @@ def test_detached_head_is_also_a_halt(repos: tuple[Path, Path, Path]) -> None:
 
 
 def test_right_branch_passes_the_check(repos: tuple[Path, Path, Path]) -> None:
-    """Проверка не должна мешать нормальной работе."""
+    """The check must not get in the way of normal operation."""
     _, pi, _ = repos
     git(pi).fetch_and_fast_forward()
     assert run(pi, "rev-parse", "--abbrev-ref", "HEAD") == "main"

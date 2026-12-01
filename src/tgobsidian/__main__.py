@@ -1,7 +1,7 @@
-"""Точка входа: конфигурация, зависимости, запуск.
+"""Entry point: configuration, dependencies, startup.
 
-Доигрывание незавершённого живёт в ``bot.run``, а не здесь: его итоги надо
-доставить владельцу, а для этого нужен уже созданный бот.
+Replaying unfinished work lives in ``bot.run`` rather than here: its results have to
+be delivered to the owner, and that requires an already-created bot.
 """
 
 from __future__ import annotations
@@ -22,10 +22,10 @@ from .vaultgit import VaultGit
 
 
 class _RedactingFormatter(logging.Formatter):
-    """Вырезает известные секреты из итоговой строки лога, включая traceback.
+    """Strips known secrets from the final log line, traceback included.
 
-    Секретов два, не один: ключ OpenAI попадает в сообщения об ошибках SDK так же
-    легко, как токен бота — в URL Telegram.
+    There are two secrets, not one: the OpenAI key leaks into SDK error messages as
+    easily as the bot token leaks through Telegram URLs.
     """
 
     def __init__(self, secrets: Iterable[str], fmt: str) -> None:
@@ -68,8 +68,8 @@ def main() -> None:
         log.warning("OPENAI_API_KEY не задан: голосовые будут сохраняться без расшифровки")
     enricher: Enricher | None = None
     if cfg.llm_model.strip().lower() == "off":
-        # Выключатель нужен для отката к поведению фазы 2 БЕЗ потери распознавания:
-        # отсутствие ключа выключает и то, и другое.
+        # The switch exists to roll back to phase 2 behaviour WITHOUT losing speech
+        # recognition: a missing key turns off both.
         log.info("LLM_MODEL=off: обогащение выключено, заметки будут как в фазе 2")
     elif cfg.openai_api_key:
         enricher = OpenAiEnricher(

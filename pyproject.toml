@@ -19,40 +19,14 @@ target-version = "py313"
 select = ["E", "F", "W", "I", "N", "UP", "B", "C4", "SIM", "RET", "PTH", "RUF"]
 
 [tool.ruff.lint.per-file-ignores]
-# Докстринги и комментарии тестов написаны по-русски, а в русском тексте есть
-# буквы, визуально неотличимые от латинских. Это свойство языка, не ошибка:
-# для файлов с русским текстом в src исключения стоят по той же причине.
+# The bot speaks Russian to its owner, and Russian text contains letters that are
+# visually indistinguishable from Latin ones ("с", "е", "о" and friends). RUF001-003
+# flag exactly that as a possible homoglyph attack, which here is a property of the
+# language rather than a defect, so those rules are off wherever Russian text lives:
+# reply strings, the text written into notes, the model's system prompt, the
+# transliteration table, and the fixtures the tests assert against.
+"src/tgobsidian/*.py" = ["RUF001", "RUF002", "RUF003"]
 "tests/*" = ["S101", "RUF001", "RUF002", "RUF003"]
-# Таблица транслитерации состоит из кириллических букв, часть которых визуально
-# неотличима от латинских. Это суть таблицы, а не ошибка.
-"src/tgobsidian/notes.py" = ["RUF001", "RUF002", "RUF003"]
-# В index.py кириллица в регулярках и в нормализации — по той же причине.
-"src/tgobsidian/index.py" = ["RUF001", "RUF002", "RUF003"]
-# Русские докстринги и комментарии store.py и __main__.py — по той же причине.
-"src/tgobsidian/store.py" = ["RUF001", "RUF002", "RUF003"]
-"src/tgobsidian/__main__.py" = ["RUF001", "RUF002", "RUF003"]
-# В vaultgit.py русский текст в докстринге, комментарии и сообщениях об ошибках содержит
-# буквы, визуально неотличимые от латинских.
-"src/tgobsidian/vaultgit.py" = ["RUF001", "RUF002", "RUF003"]
-# Русские комментарии и докстринги config.py — по той же причине.
-"src/tgobsidian/config.py" = ["RUF001", "RUF002", "RUF003"]
-# Русские докстринги, комментарии и текст системного промпта enrich.py — по той же причине.
-"src/tgobsidian/enrich.py" = ["RUF001", "RUF002", "RUF003"]
-# Русский текст в докстринге и комментариях pipeline.py — по той же причине.
-"src/tgobsidian/pipeline.py" = ["RUF001", "RUF002", "RUF003"]
-# Русский текст в докстринге, комментариях и сообщениях об ошибках audio.py — по той же причине.
-"src/tgobsidian/audio.py" = ["RUF001", "RUF002", "RUF003"]
-# Русские тексты ответов и докстринг bot.py — по той же причине.
-# Русский текст в докстринге, комментариях и сообщениях об ошибках asr.py — по той же причине.
-"src/tgobsidian/asr.py" = ["RUF001", "RUF002", "RUF003"]
-"src/tgobsidian/bot.py" = ["RUF001", "RUF002", "RUF003"]
-# Русские тексты и комментарии в тестах содержат буквы, визуально неотличимые
-# от латинских, — по той же причине, что и в самих модулях.
-"tests/test_bot.py" = ["RUF001", "RUF002", "RUF003"]
-"tests/test_pipeline.py" = ["RUF001", "RUF002", "RUF003"]
-"tests/test_audio.py" = ["RUF001", "RUF002", "RUF003"]
-# Маркер пропуска содержит тире в диапазоне времени.
-"tests/test_asr.py" = ["RUF001", "RUF002", "RUF003"]
 
 [tool.mypy]
 python_version = "3.13"
@@ -61,8 +35,8 @@ packages = ["tgobsidian"]
 strict = true
 warn_unreachable = true
 
-# snowballstemmer не поставляет py.typed, поэтому strict-режим иначе падает на импорте.
-# Границу типизируем сами протоколом в index.py, а не ослаблением правил.
+# snowballstemmer ships no py.typed, so strict mode would otherwise fail on the import.
+# The boundary is typed with a Protocol in index.py rather than by loosening the rules.
 [[tool.mypy.overrides]]
 module = ["snowballstemmer.*"]
 ignore_missing_imports = true

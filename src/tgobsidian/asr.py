@@ -1,12 +1,12 @@
-"""Распознавание речи. Движок спрятан за интерфейсом Asr.
+"""Speech recognition. The engine hides behind the Asr interface.
 
-Пайплайн знает только про Transcript и AsrError, поэтому провайдера можно
-заменить (фаза 5 добавит локальный fallback), не трогая остальной код.
+The pipeline knows only about Transcript and AsrError, so the provider can be
+replaced (phase 5 will add a local fallback) without touching the rest of the code.
 
-Наружу из модуля выходит только AsrError: ошибка провайдера, таймаут, нет
-файла и сбой нарезки аудио (AudioError) приходят одним типом. Исходное аудио
-модуль никогда не удаляет: каждый кусок создаётся во временном каталоге и
-удаляется сразу после своего запроса, а каталог — целиком.
+Only AsrError leaves the module: a provider error, a timeout, a missing file and a
+failure while slicing the audio (AudioError) all arrive as one type. The module
+never deletes the source audio: each chunk is created in a temporary directory and
+removed right after its own request, and the directory is removed as a whole.
 """
 
 from __future__ import annotations
@@ -20,11 +20,11 @@ from typing import BinaryIO, Protocol, cast
 from .audio import AudioError, chunk_count, extract_chunk, join_transcripts, probe_duration
 
 _OVERLAP_S = 2
-# Куски уезжают в FLAC, а не в raw PCM: сжатие без потерь, поэтому точность не
-# меняется вообще, а запрос вместо ~19 МБ на десять минут весит ~10 МБ. Это
-# держит chunk_s=600 (на нём построены индексы маркеров пропуска и доказательства
-# покрытия хвоста) и не упирается в неподтверждённый 20-мегабайтный предел
-# провайдера и в таймаут запроса на домашнем канале.
+# Chunks are sent as FLAC rather than raw PCM: the compression is lossless, so
+# accuracy does not change at all, while a request weighs ~10 MB instead of ~19 MB
+# per ten minutes. That keeps chunk_s=600 (the gap-marker indices and the proof that
+# the tail is covered are built on it) and avoids running into the provider's
+# unconfirmed 20 MB limit and the request timeout on a home connection.
 _CHUNK_CODEC = "flac"
 _CHUNK_SUFFIX = ".flac"
 
@@ -37,7 +37,7 @@ class Transcript:
 
 
 class AsrError(RuntimeError):
-    """Распознать не удалось. Аудио при этом не теряется."""
+    """Recognition failed. The audio is not lost in the process."""
 
 
 class Asr(Protocol):
@@ -57,7 +57,7 @@ class _Audio(Protocol):
 
 
 class _Client(Protocol):
-    """Та часть openai.OpenAI, которой мы пользуемся."""
+    """The part of openai.OpenAI that we actually use."""
 
     audio: _Audio
 
@@ -82,16 +82,17 @@ class OpenAiAsr:
         else:
             from openai import OpenAI
 
-            # Запрос идёт синхронно в потоке цикла событий, поэтому таймаут и
-            # число повторов заданы явно: иначе подвисший HTTP остановит приём
-            # сообщений, а повторы SDK по умолчанию умножат эту паузу.
+            # The request runs synchronously in the event-loop thread, so the timeout
+            # and the retry count are set explicitly: otherwise a hung HTTP call would
+            # stop message intake, and the SDK's default retries would multiply that
+            # pause.
             self._client = cast(
                 "_Client",
                 OpenAI(api_key=api_key, timeout=timeout_s, max_retries=max_retries),
             )
 
     def transcribe(self, wav_path: Path, *, lang_hint: str | None = None) -> Transcript:
-        """Любой сбой, включая AudioError, превращается в AsrError."""
+        """Any failure, AudioError included, is turned into AsrError."""
         if not wav_path.is_file():
             raise AsrError(f"нет файла для распознавания: {wav_path}")
         started = time.monotonic()
@@ -102,12 +103,12 @@ class OpenAiAsr:
                 )
                 texts: list[str] = []
                 for index in range(count):
-                    # Запросы идут в потоке цикла событий: общий срок не даёт
-                    # длинной записи заблокировать приём сообщений на десятки минут.
+                    # Requests run in the event-loop thread: the overall deadline stops
+                    # a long recording from blocking message intake for tens of minutes.
                     if index and time.monotonic() - started >= self._deadline_s:
                         raise AsrError("превышен общий срок распознавания")
-                    # Кусок создаётся, отправляется и удаляется: в каталоге лежит
-                    # не больше одного, иначе длинная запись дублировалась бы в tmpfs.
+                    # A chunk is created, sent and deleted: the directory holds at most
+                    # one, otherwise a long recording would be duplicated in tmpfs.
                     part = extract_chunk(
                         wav_path,
                         Path(tmp),
@@ -128,7 +129,7 @@ class OpenAiAsr:
             raise AsrError(f"ошибка файловой системы: {exc}") from exc
 
         if len(texts) > 1 and any(texts):
-            # Пустой кусок не выбрасываем молча: владелец должен видеть дыру.
+            # An empty chunk is not dropped silently: the owner must see the hole.
             texts = [t or self._gap_marker(i, len(texts)) for i, t in enumerate(texts)]
         text = join_transcripts(texts)
         if not text:
@@ -153,7 +154,7 @@ class OpenAiAsr:
             text = response.text
             if not isinstance(text, str):
                 raise TypeError(f"поле text имеет тип {type(text).__name__}")
-        except Exception as exc:  # любой сбой SDK обязан выйти как AsrError
+        except Exception as exc:  # any SDK failure must come out as AsrError
             raise AsrError(f"ошибка распознавания: {exc}") from exc
         return text.strip()
 

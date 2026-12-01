@@ -82,11 +82,11 @@ def test_durability_pragmas_are_actually_set(store: Store):
 
 
 def test_committed_state_survives_an_unclosed_connection(tmp_path: Path):
-    """Имитация аварийной остановки: первое соединение не закрывается.
+    """Simulates a crash: the first connection is not closed.
 
-    Чистый close() делает checkpoint WAL, поэтому тест после закрытия прошёл бы
-    даже без synchronous=FULL и автокоммита. Здесь первое соединение остаётся
-    открытым, то есть проверяется именно зафиксированность каждого перехода.
+    A clean close() checkpoints the WAL, so the test would pass after closing even without
+    synchronous=FULL and autocommit. Here the first connection stays open, so what is
+    verified is precisely that every transition was committed.
     """
     db = tmp_path / "state.db"
     first = Store(db)
@@ -160,7 +160,7 @@ def test_asr_engine_is_its_own_column(store: Store):
     msg = store.get(1, 100)
     assert msg is not None
     assert msg.asr_engine == "gpt-transcribe"
-    # enrichment остаётся свободным под JSON от LLM в фазе 3.
+    # enrichment stays free for the LLM's JSON in phase 3.
     assert msg.enrichment is None
 
 

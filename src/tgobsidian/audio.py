@@ -1,21 +1,21 @@
-"""Подготовка аудио: конвертация в wav 16 кГц моно и нарезка длинного.
+"""Audio preparation: converting to 16 kHz mono wav and splitting long recordings.
 
-Модуль ничего не знает о Telegram, заметках и провайдере распознавания: он
-гоняет ffmpeg/ffprobe над путями и возвращает пути и строки. Любая проблема с
-входным файлом превращается в AudioError, других исключений наружу не уходит.
+The module knows nothing about Telegram, notes or the speech-recognition provider: it
+runs ffmpeg/ffprobe over paths and returns paths and strings. Any problem with the
+input file becomes an AudioError, and no other exceptions escape.
 
-Молча обрезать аудио запрещено: диктовка, потерявшая последние секунды, хуже
-упавшей с ошибкой, потому что владелец не узнает о потере. Поэтому число
-кусков считается так, чтобы последний кусок гарантированно дотягивался до
-конца записи.
+Silently truncating audio is forbidden: a dictation that lost its last seconds is worse
+than one that failed with an error, because the owner will not learn about the loss.
+That is why the number of chunks is computed so that the last chunk is guaranteed to
+reach the end of the recording.
 
-Куски перекрываются на overlap_s секунд: слово, произнесённое на стыке, иначе
-разрезалось бы пополам и терялось в обоих кусках. Дубли на стыке остаются в
-тексте осознанно; убирать их не нужно (YAGNI), хватает того, что слово цело.
+Chunks overlap by overlap_s seconds: a word spoken at a boundary would otherwise be cut
+in half and lost in both chunks. Duplicates at the boundary stay in the text on
+purpose; there is no need to remove them (YAGNI), it is enough that the word is intact.
 
-Куски выдаются по одному (``chunk_count`` + ``extract_chunk``): на целевой машине
-временный каталог лежит в tmpfs, и материализовать сразу все куски значило бы
-держать в памяти вторую копию всей записи.
+Chunks are produced one at a time (``chunk_count`` + ``extract_chunk``): on the target
+machine the temporary directory lives in tmpfs, and materializing all chunks at once
+would mean keeping a second copy of the whole recording in memory.
 """
 
 from __future__ import annotations
@@ -24,19 +24,21 @@ import math
 import subprocess
 from pathlib import Path
 
-# Повреждённый или подложенный файл не должен подвесить процесс: у ffmpeg есть
-# таймаут, и stdin закрыт, чтобы он не ждал ввода. Урок из git-слоя.
+# A corrupted or maliciously crafted file must not hang the process: ffmpeg has a
+# timeout, and stdin is closed so that it does not wait for input. A lesson from the
+# git layer.
 _FFMPEG_TIMEOUT = 120.0
 _STDERR_LIMIT = 500
-# Допустимая потеря при конвертации — плоские две секунды, без доли длины.
-# Процент корректировал бы не то: расхождение между контейнерами абсолютное, а
-# пропорциональный допуск молча разрешал бы на часовой записи потерять полминуты речи.
+# The tolerated loss during conversion is a flat two seconds, not a fraction of the
+# length. A percentage would correct the wrong thing: the discrepancy between containers
+# is absolute, and a proportional tolerance would silently allow losing half a minute of
+# speech on an hour-long recording.
 _LOSS_MAX_S = 2.0
 _MIN_TAIL_S = 0.5
 
 
 class AudioError(RuntimeError):
-    """ffmpeg/ffprobe не смогли обработать файл."""
+    """ffmpeg/ffprobe could not process the file."""
 
 
 def _run(
@@ -89,16 +91,16 @@ def probe_duration(path: Path) -> float:
 
 
 def convert_to_wav16k(src: Path, dst: Path) -> None:
-    """Конвертирует в wav 16 кГц моно s16.
+    """Converts to 16 kHz mono s16 wav.
 
-    ffmpeg выходит с кодом 0, даже если в середине потока повреждены данные, и
-    просто выкидывает испорченный кусок. Поэтому длительность результата
-    сверяется с длительностью источника, и заметная потеря даёт AudioError.
+    ffmpeg exits with code 0 even if data in the middle of the stream is corrupted, and
+    simply drops the damaged piece. That is why the duration of the result is compared
+    with the duration of the source, and a noticeable loss raises AudioError.
 
-    Проверка НЕ ловит обрыв файла при скачивании: контейнер тогда сам
-    сообщает укороченную длительность, и источник с результатом сходятся.
-    Сравнить с настоящей длиной записи можно только по данным Telegram
-    (voice.duration), это забота вызывающего.
+    The check does NOT catch a file cut short during download: the container itself
+    then reports the shortened duration, and the source and the result agree. The only
+    way to compare against the true length of the recording is Telegram's data
+    (voice.duration), and that is the caller's job.
     """
     if not src.exists():
         raise AudioError(f"нет исходного файла: {src}")
@@ -126,25 +128,25 @@ def convert_to_wav16k(src: Path, dst: Path) -> None:
 
 def _validate_chunking(chunk_s: int, overlap_s: int) -> None:
     if chunk_s <= 0 or overlap_s < 0 or overlap_s >= chunk_s:
-        # Отрицательное перекрытие оставило бы между кусками дыры.
+        # A negative overlap would leave gaps between chunks.
         raise AudioError("нужно 0 <= overlap_s < chunk_s")
 
 
 def chunk_count(duration: float, *, chunk_s: int = 600, overlap_s: int = 2) -> int:
-    """Сколько кусков нужно, чтобы покрыть запись целиком.
+    """How many chunks are needed to cover the whole recording.
 
-    Кусок i покрывает [i*step, i*step + chunk_s]. Последний (i = count - 1)
-    кончается на count*step + overlap_s >= duration, потому что
-    count >= (duration - overlap_s) / step. Хвост не теряется.
+    Chunk i covers [i*step, i*step + chunk_s]. The last one (i = count - 1)
+    ends at count*step + overlap_s >= duration, because
+    count >= (duration - overlap_s) / step. The tail is not lost.
     """
     _validate_chunking(chunk_s, overlap_s)
     if duration <= chunk_s:
         return 1
     step = chunk_s - overlap_s
     count = math.ceil((duration - overlap_s) / step)
-    # Хвост короче _MIN_TAIL_S провайдер может отвергнуть как пустой файл.
-    # Последний кусок читается до конца потока, так что при слиянии он сам
-    # захватывает этот хвост.
+    # The provider may reject a tail shorter than _MIN_TAIL_S as an empty file. The last
+    # chunk is read to the end of the stream, so once merged it picks up this tail
+    # itself.
     if count > 1 and duration - (count - 1) * step < _MIN_TAIL_S:
         count -= 1
     return count
@@ -161,12 +163,13 @@ def extract_chunk(
     codec: str | None = None,
     suffix: str = ".wav",
 ) -> Path:
-    """Вырезает ровно один кусок, не материализуя остальные.
+    """Cuts out exactly one chunk without materializing the others.
 
-    Нарезка по одному куску существует ради памяти: на целевой машине /tmp — это
-    tmpfs, то есть резидентная память, и сразу все куски длинной записи весили бы
-    там столько же, сколько сама запись. ``index`` и ``count`` — те же, что в
-    ``chunk_count``, поэтому смещения и индексы совпадают с нарезкой целиком.
+    Cutting one chunk at a time exists for the sake of memory: on the target machine
+    /tmp is tmpfs, that is, resident memory, and all the chunks of a long recording at
+    once would weigh as much there as the recording itself. ``index`` and ``count`` are
+    the same as in ``chunk_count``, so the offsets and indices match cutting the whole
+    recording in one go.
     """
     _validate_chunking(chunk_s, overlap_s)
     try:
@@ -175,8 +178,8 @@ def extract_chunk(
         raise AudioError(f"не удалось создать каталог {out_dir}: {exc}") from exc
     step = chunk_s - overlap_s
     dst = out_dir / f"{src.stem}.part{index:03d}{suffix}"
-    # У последнего куска нет -t: он читает до конца потока и не зависит от
-    # того, насколько честно заголовок контейнера указывает длительность.
+    # The last chunk has no -t: it reads to the end of the stream and does not depend on
+    # how honestly the container header states the duration.
     length = [] if index == count - 1 else ["-t", f"{chunk_s}"]
     encode = ["-c:a", codec] if codec else []
     _run(
@@ -192,12 +195,12 @@ def extract_chunk(
 def split_wav(
     src: Path, out_dir: Path, *, chunk_s: int = 600, overlap_s: int = 2
 ) -> list[Path]:
-    """Нарезает аудио на перекрывающиеся куски. Короткое возвращает как есть.
+    """Splits audio into overlapping chunks. A short recording is returned as is.
 
-    Возвращаемый список может быть ровно [src]: вызывающий должен удалять
-    out_dir целиком и не удалять возвращённые пути по одному, иначе пропадёт
-    исходный файл. Материализует все куски сразу, поэтому распознавание ходит
-    не сюда, а в ``chunk_count`` и ``extract_chunk``.
+    The returned list may be exactly [src]: the caller must delete out_dir as a whole
+    and not delete the returned paths one by one, or the source file will be lost. It
+    materializes all chunks at once, which is why recognition goes through
+    ``chunk_count`` and ``extract_chunk`` instead.
     """
     duration = probe_duration(src)
     count = chunk_count(duration, chunk_s=chunk_s, overlap_s=overlap_s)

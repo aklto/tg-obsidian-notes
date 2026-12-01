@@ -1,15 +1,16 @@
-"""Запись markdown-заметок: slug, имя файла, frontmatter, атомарная запись.
+"""Writing markdown notes: slug, file name, frontmatter, atomic write.
 
-Тело заметки сохраняется дословно. Любые метаданные — только в YAML frontmatter.
-Модуль чистый: строит строки и пишет файлы, ничего не знает про SQLite и Telegram.
+The note body is preserved verbatim. Any metadata goes only into the YAML frontmatter.
+The module is pure: it builds strings and writes files, and knows nothing about SQLite
+or Telegram.
 
-Неочевидные решения:
-- суффикс .md добавляется ровно один раз, через явную проверку;
-- существующий файл никогда не перезаписывается, при коллизии добавляется -2, -3;
-- запись идёт через временный файл в том же каталоге и os.replace, поэтому
-  читатель никогда не видит наполовину записанную заметку;
-- sha256 считается от тех же байтов, что записаны на диск: по нему позже
-  определяют, правил ли владелец заметку вручную.
+Non-obvious decisions:
+- the .md suffix is added exactly once, via an explicit check;
+- an existing file is never overwritten; on a collision -2, -3 is appended;
+- the write goes through a temporary file in the same directory and os.replace, so a
+  reader never sees a half-written note;
+- sha256 is computed over the same bytes that are written to disk: it is later used to
+  tell whether the owner edited the note by hand.
 """
 
 from __future__ import annotations
@@ -60,21 +61,23 @@ _TRANSLIT = {
 }
 
 _ALLOWED = re.compile(r"[^a-z0-9]+")
-# Точка считается концом предложения только перед пробелом или в конце строки,
-# иначе «докер 1.2» превращается в «докер 1».
+# A period counts as the end of a sentence only before whitespace or at the end of the
+# string, otherwise "докер 1.2" turns into "докер 1".
 _SENTENCE_END = re.compile(r"[.!?](?:\s|$)|\n")
-# Без кавычек пишем только заведомо безопасный скаляр: список разрешённых символов
-# вместо списка запрещённых. Запятая и фигурные скобки исключены, потому что значение
-# может попасть во flow-последовательность `[a, b]`, где запятая разделяет элементы.
+# Only a scalar that is known to be safe is written without quotes: an allowlist of
+# characters rather than a denylist. The comma and curly braces are excluded because the
+# value may end up in a flow sequence `[a, b]`, where the comma separates elements.
 _SAFE_SCALAR = re.compile(r"[0-9A-Za-zА-Яа-яЁё][0-9A-Za-zА-Яа-яЁё _\-/.]*")
-# Пробел на будущее: YAML 1.1 считает булевыми и односимвольные «y»/«n», их здесь нет.
-# Недостижимо, пока значения пишет только код: в фазе 3 теги начнёт предлагать модель,
-# и список нужно будет расширить (см. index._unquote_scalar).
+# A gap left for the future: YAML 1.1 treats the single-character "y"/"n" as booleans
+# too, and they are not listed here. Unreachable while only code writes the values: in
+# phase 3 the model will start proposing tags, and the list will need to be extended
+# (see index._unquote_scalar).
 _RESERVED_SCALARS = frozenset(
     {"true", "false", "yes", "no", "on", "off", "null", "none", "~", ""}
 )
-# Строки, которые YAML привёл бы к числу, дате или булеву значению.
-# Подчёркивания и висящая точка учтены: в YAML 1.1 «1_000» это 1000, «1.» это 1.0.
+# Strings that YAML would coerce to a number, a date or a boolean.
+# Underscores and a trailing period are accounted for: in YAML 1.1 "1_000" is 1000 and
+# "1." is 1.0.
 _NON_STRING_LIKE = re.compile(
     r"""
       ^[-+.]?\d[\d_]*([.,][\d_]*)?([eE][-+]?\d+)?$   # целое, дробное, экспонента
@@ -84,8 +87,8 @@ _NON_STRING_LIKE = re.compile(
     """,
     re.VERBOSE,
 )
-# json.dumps не экранирует эти символы, но YAML 1.1 считает их переводами строки,
-# поэтому внутри кавычек они всё равно способны разорвать значение.
+# json.dumps does not escape these characters, but YAML 1.1 treats them as line breaks,
+# so even inside quotes they can still break the value apart.
 _YAML_BREAKS = {"\u0085": "\\u0085", "\u2028": "\\u2028", "\u2029": "\\u2029"}
 _AUDIO_NOTICE = "Аудиозапись `{name}` осталась на Pi и в vault не синхронизируется."
 
@@ -103,9 +106,10 @@ class NoteContent:
     aliases: tuple[str, ...] = field(default=())
     asr: str | None = None
     asr_failed: bool = False
-    # Имя файла записи, не путь внутри vault: запись лежит вне vault и в заметку
-    # попадает только именем. Вложение `![[...]]` здесь было бы ложью — на маке
-    # этого файла нет, и Obsidian показал бы неразрешённую ссылку.
+    # The recording's file name, not a path inside the vault: the recording lives outside
+    # the vault and reaches the note only by name. An `![[...]]` embed here would be a
+    # lie: that file does not exist on the Mac, and Obsidian would show an unresolved
+    # link.
     audio_file: str | None = None
     forwarded_from: str | None = None
 
@@ -120,16 +124,16 @@ def slugify(title: str, *, max_len: int = 60) -> str:
 
 
 def note_filename(created: datetime, title: str) -> str:
-    """Имя вида '2026-11-30 1842 slug.md'. Суффикс .md добавляется ровно один раз."""
+    """A name like '2026-11-30 1842 slug.md'. The .md suffix is added exactly once."""
     stamp = created.strftime("%Y-%m-%d %H%M")
     slug = slugify(title)
     base = f"{stamp} {slug}"
-    # Страховка на случай, если slugify перестанет убирать точки.
+    # A safeguard in case slugify ever stops stripping periods.
     return base if base.endswith(".md") else f"{base}.md"
 
 
 def _quote(value: str) -> str:
-    """Строка JSON — корректный YAML-скаляр в кавычках, плюс добиваем переводы строк."""
+    """A JSON string is a valid quoted YAML scalar; we also finish off the line breaks."""
     quoted = json.dumps(value, ensure_ascii=False)
     for char, escape in _YAML_BREAKS.items():
         quoted = quoted.replace(char, escape)
@@ -137,12 +141,11 @@ def _quote(value: str) -> str:
 
 
 def _yaml_scalar(value: str) -> str:
-    """Готовит значение к записи в YAML.
+    """Prepares a value for writing into YAML.
 
-    Значения приходят из ненадёжных источников: имя пользователя Telegram,
-    вывод модели, транскрипт. Безопасное пишем как есть, остальное — как
-    строку JSON: она же является корректным YAML-скаляром в двойных кавычках,
-    поэтому YAML-библиотека не нужна.
+    Values come from untrusted sources: the Telegram username, model output, the
+    transcript. Safe ones are written as is, everything else as a JSON string: that is
+    also a valid double-quoted YAML scalar, so no YAML library is needed.
     """
     if value != value.strip():
         return _quote(value)
@@ -154,12 +157,12 @@ def _yaml_scalar(value: str) -> str:
 
 
 def _one_line(value: str) -> str:
-    """Убирает переводы строк: заголовок и ссылка обязаны занимать одну строку."""
+    """Removes line breaks: a title and a link must each fit on a single line."""
     return " ".join(value.split())
 
 
 def _wikilink(target: str) -> str:
-    """Готовит цель wiki-ссылки: одна строка без закрывающих скобок внутри."""
+    """Prepares a wiki-link target: a single line with no closing brackets inside."""
     return _one_line(target).replace("[[", "").replace("]]", "")
 
 
@@ -170,9 +173,9 @@ def _yaml_list(values: tuple[str, ...]) -> str:
 def render_note(content: NoteContent) -> str:
     head: list[str] = [
         "---",
-        # Заголовок в свойствах, а не только в теле: Obsidian показывает в графе и
-        # на вкладках имя файла, а оно у заметок бота техническое. Плагин, умеющий
-        # подставлять заголовок, читает именно это свойство.
+        # The title goes into the properties, not only the body: Obsidian shows the file
+        # name in the graph and on tabs, and for the bot's notes it is a technical one.
+        # A plugin that can substitute the title reads exactly this property.
         f"title: {_yaml_scalar(_one_line(content.title))}",
         f"created: {content.created.isoformat()}",
         "source: telegram",
@@ -196,9 +199,9 @@ def render_note(content: NoteContent) -> str:
 
     heading = _one_line(content.title)
     parts: list[str] = ["\n".join(head), "", f"# {heading}", ""]
-    # У короткого сообщения заголовок равен всему тексту, и повторять его под
-    # самим собой незачем: ничего не теряется, а заметка перестаёт выглядеть
-    # так, будто её собрали небрежно.
+    # For a short message the title equals the entire text, and there is no point in
+    # repeating it right under itself: nothing is lost, and the note no longer looks as
+    # if it was put together carelessly.
     if content.body and _one_line(content.body) != heading:
         parts.append(content.body)
         parts.append("")
@@ -213,7 +216,7 @@ def render_note(content: NoteContent) -> str:
 
 
 def write_note(vault: Path, rel_dir: str, filename: str, text: str) -> tuple[Path, str]:
-    """Атомарная запись. Существующий файл не перезаписывается — добавляется суффикс."""
+    """Atomic write. An existing file is not overwritten; a suffix is added instead."""
     directory = vault / rel_dir
     directory.mkdir(parents=True, exist_ok=True)
 
@@ -232,7 +235,8 @@ def write_note(vault: Path, rel_dir: str, filename: str, text: str) -> tuple[Pat
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-        # mkstemp отдаёт 0600; заметку должен читать и Obsidian, и синхронизация.
+        # mkstemp creates the file with mode 0600; both Obsidian and the sync must be able
+        # to read the note.
         tmp_path.chmod(0o644)
         tmp_path.replace(target)
     except BaseException:

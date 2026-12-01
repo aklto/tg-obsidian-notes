@@ -322,12 +322,16 @@ async def resume_loop(
         if notify is None:
             continue
         for result in results:
-            if not result.needs_alert:
+            # Доигранное сообщение обязано получить ответ: обработчик на него уже
+            # ответил «повторю сам», и без этого владелец никогда не узнал бы, чем
+            # кончилось. Оба повода одноразовые: committed и failed выходят из
+            # pending(), а needs_alert поднимается ровно один раз.
+            if not (result.needs_alert or result.state is State.COMMITTED):
                 continue
             try:
                 await notify(result)
             except Exception:
-                log.exception("не удалось предупредить владельца о застрявшем сообщении")
+                log.exception("не удалось сообщить владельцу об итоге сообщения")
 
 
 async def run(cfg: Config, pipeline: Pipeline) -> None:
@@ -336,7 +340,16 @@ async def run(cfg: Config, pipeline: Pipeline) -> None:
     secrets = tuple(x for x in (cfg.tg_token, cfg.openai_api_key) if x)
 
     async def notify(result: Result) -> None:
-        await bot.send_message(result.chat_id, stuck_reply(result, secrets))
+        if result.needs_alert:
+            await bot.send_message(result.chat_id, stuck_reply(result, secrets))
+            return
+        uri: str | None = None
+        if result.note_rel:
+            try:
+                uri = pipeline.obsidian_uri(result.note_rel)
+            except Exception:
+                log.exception("не удалось собрать ссылку obsidian://, отвечаю без неё")
+        await bot.send_message(result.chat_id, reply_text(result, uri, secrets))
 
     resumer = asyncio.create_task(resume_loop(pipeline.resume_all, RESUME_INTERVAL_S, notify))
     try:

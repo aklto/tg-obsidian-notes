@@ -204,7 +204,7 @@ async def test_resume_loop_logs_failure(caplog: pytest.LogCaptureFixture) -> Non
     assert any(r.exc_info for r in caplog.records)
 
 
-async def test_resume_loop_notifies_the_owner_only_about_alerting_results() -> None:
+async def test_resume_loop_stays_silent_about_messages_still_in_flight() -> None:
     stuck = Result(
         note_rel=None,
         state=State.NOTED,
@@ -214,7 +214,8 @@ async def test_resume_loop_notifies_the_owner_only_about_alerting_results() -> N
         attempts=10,
         needs_alert=True,
     )
-    quiet = Result(note_rel="Inbox/a.md", state=State.COMMITTED, chat_id=1, message_id=8)
+    # Ещё не доигранное сообщение молчит: обработчик о нём уже ответил.
+    quiet = Result(note_rel=None, state=State.NOTED, error="x", chat_id=1, message_id=8)
     seen = asyncio.Event()
     notify = AsyncMock(side_effect=lambda _r: seen.set())
 
@@ -676,3 +677,20 @@ def test_reply_on_full_disk_is_distinct_and_says_nothing_was_created() -> None:
     assert "места" in lowered
     assert "не создана" in lowered
     assert "200" in text
+
+
+async def test_resume_loop_reports_a_recovered_message_to_its_chat() -> None:
+    done = Result(
+        note_rel="Inbox/a.md", state=State.COMMITTED, chat_id=1, message_id=7, links=("Docker",)
+    )
+    pending = Result(note_rel="Inbox/b.md", state=State.NOTED, chat_id=1, message_id=8)
+    seen = asyncio.Event()
+    notify = AsyncMock(side_effect=lambda _r: seen.set())
+
+    task = asyncio.create_task(resume_loop(lambda: [done, pending], 0.001, notify))
+    await asyncio.wait_for(seen.wait(), timeout=5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    # О доигранном сообщении говорим, о том, что ещё в работе, — молчим.
+    assert all(call.args[0] is done for call in notify.await_args_list)

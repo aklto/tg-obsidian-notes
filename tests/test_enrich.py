@@ -79,10 +79,18 @@ def test_parses_a_well_formed_answer() -> None:
 
 
 def test_network_error_becomes_enrich_error() -> None:
+    """Тип исходного исключения обязан попасть в текст, а причина — в __cause__.
+
+    По этому префиксу вызывающая сторона отличает сломанную конфигурацию (TypeError,
+    400 от модели без нужного параметра) от недоступности провайдера. Без проверки
+    удаление префикса оставило бы весь набор зелёным.
+    """
     enricher, _ = make(error=RuntimeError("таймаут"))
     with pytest.raises(EnrichError) as caught:
         enricher.enrich("текст", [], [])
     assert "таймаут" in str(caught.value)
+    assert "RuntimeError" in str(caught.value)
+    assert isinstance(caught.value.__cause__, RuntimeError)
 
 
 def test_broken_json_becomes_enrich_error() -> None:
@@ -104,29 +112,39 @@ def test_answer_without_text_becomes_enrich_error(content: str | None) -> None:
         enricher.enrich("текст", [], [])
 
 
-def test_answer_that_is_not_an_object_becomes_enrich_error() -> None:
-    enricher, _ = make("[1, 2, 3]")
-    with pytest.raises(EnrichError):
+@pytest.mark.parametrize("answer", ["[1, 2, 3]", "5", "null", '"строка"'])
+def test_answer_that_is_not_an_object_becomes_enrich_error(answer: str) -> None:
+    """Ветка несущая, и текст проверяется не ради красоты.
+
+    Без неё список попал бы в _shaped и дал бы «нет полей» — тест на один тип
+    исключения прошёл бы со сломанным кодом. А скаляр вроде 5 дал бы `"title" not in 5`,
+    то есть TypeError вне try, и из модуля вышло бы исключение не типа EnrichError.
+    """
+    enricher, _ = make(answer)
+    with pytest.raises(EnrichError, match="не объект"):
         enricher.enrich("текст", [], [])
 
 
 @pytest.mark.parametrize(
-    "answer",
+    ("answer", "reason"),
     [
-        '{"title": 42, "links": [], "new_concepts": []}',
-        '{"title": "т", "links": "Лампы", "new_concepts": []}',
-        '{"title": "т", "links": [1], "new_concepts": []}',
-        '{"title": "т", "links": [], "new_concepts": "Светодиоды"}',
+        ('{"title": 42, "links": [], "new_concepts": []}', "title не строка"),
+        ('{"title": "т", "links": "Лампы", "new_concepts": []}', "links не список"),
+        ('{"title": "т", "links": [1], "new_concepts": []}', "links содержит не строку"),
+        (
+            '{"title": "т", "links": [], "new_concepts": "Светодиоды"}',
+            "new_concepts не список",
+        ),
     ],
 )
-def test_wrong_field_types_are_a_failure_not_an_empty_result(answer: str) -> None:
+def test_wrong_field_types_are_a_failure_not_an_empty_result(answer: str, reason: str) -> None:
     """Сломанная форма обязана быть отличима от «модель честно ничего не нашла».
 
     Если бы она давала пустой результат, заметка молча выходила бы без связей, и в
     журнале не осталось бы следа о том, что модель сломана.
     """
     enricher, _ = make(answer)
-    with pytest.raises(EnrichError):
+    with pytest.raises(EnrichError, match=reason):
         enricher.enrich("текст", [], [])
 
 

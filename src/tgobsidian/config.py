@@ -82,7 +82,7 @@ def load_config(env: Mapping[str, str]) -> Config:
     llm_model = (env.get("LLM_MODEL") or "").strip() or Config.llm_model
     raw_timeout = (env.get("LLM_TIMEOUT_S") or "").strip()
     try:
-        llm_timeout = float(raw_timeout) if raw_timeout else 15.0
+        llm_timeout = float(raw_timeout) if raw_timeout else Config.llm_timeout_s
     except ValueError as exc:
         raise ConfigError(f"LLM_TIMEOUT_S не число: {raw_timeout!r}") from exc
     # isfinite обязателен: float("nan") <= 0 даёт False, то есть nan и inf прошли бы

@@ -113,6 +113,15 @@ ASR_MAX_ATTEMPTS = 5
 MIN_FREE_BYTES = 200 * 1024 * 1024
 
 
+class _DiskFullError(Exception):
+    """Места действительно нет — в отличие от сбоя самой проверки.
+
+    Нарочно не наследник ``OSError``: разница между «карта кончилась» и «каталог
+    на миг недоступен» здесь определяет, станет ли сообщение необратимо
+    отказанным или просто отложенным.
+    """
+
+
 @dataclass(frozen=True)
 class Result:
     note_rel: str | None
@@ -302,11 +311,10 @@ class Pipeline:
         if msg.state in (State.RECEIVED, State.TRANSCRIBED, State.ENRICHED):
             if not msg.transcript and not msg.audio_path:
                 return self._fail(msg, "нет транскрипта")
-            shortage = self._space_shortage()
-            if shortage is not None:
-                return self._fail(msg, shortage, disk_full=True)
             try:
                 msg, links = self._write(msg)
+            except _DiskFullError as exc:
+                return self._fail(msg, str(exc), disk_full=True)
             except OSError as exc:
                 return self._retry_later(msg, f"не удалось записать заметку: {exc}")
         elif msg.state is State.NOTED:
@@ -455,22 +463,23 @@ class Pipeline:
             needs_alert=attempts == FAILURE_ALERT_AFTER,
         )
 
-    def _space_shortage(self) -> str | None:
-        """Текст ошибки, если писать некуда, иначе None.
+    def _check_space(self) -> None:
+        """Поднимает ``_DiskFullError``, если писать некуда.
 
         Без этой проверки полная карта всплывает тем, что упадёт первым: где-то
         OSError при записи, где-то сбой git уже после создания файла.
+
+        Сбой самой проверки наружу уходит как ``OSError`` и становится повтором, а не
+        отказом: недоступный на миг каталог vault — то же поправимое внешнее условие,
+        что и мигнувшая сеть, и объявлять из-за него «места на диске нет» было бы
+        и неверно, и необратимо.
         """
-        try:
-            free = shutil.disk_usage(self._cfg.vault_path).free
-        except OSError as exc:
-            return f"не удалось проверить свободное место: {exc}"
+        free = shutil.disk_usage(self._cfg.vault_path).free
         if free < MIN_FREE_BYTES:
-            return (
+            raise _DiskFullError(
                 f"свободно {free // 1024 // 1024} МБ при минимуме "
                 f"{MIN_FREE_BYTES // 1024 // 1024} МБ: заметка не записана"
             )
-        return None
 
     def _links_in(self, note_rel: str | None) -> tuple[str, ...]:
         if note_rel is None:
@@ -512,6 +521,11 @@ class Pipeline:
             digest = hashlib.sha256(existing.read_bytes()).hexdigest()
             links = self._links_in(rel)
         else:
+            # Проверка места — после поиска своей заметки, а не до: в окне между
+            # записью файла и переходом в NOTED заметка уже лежит на диске, и
+            # отказ по месту похоронил бы готовую работу вместе с ответом
+            # «заметка не создана», который в этом случае был бы ложью.
+            self._check_space()
             self._index.rebuild()
             mentions = self._index.find_mentions(transcript, limit=self._cfg.max_links_per_note)
             known, _unknown = self._index.validate_links(mentions)

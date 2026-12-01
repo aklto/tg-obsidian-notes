@@ -1065,3 +1065,67 @@ def test_duration_matches_propagates_audio_error_for_garbage(env: Env, tmp_path:
     bad.write_bytes(b"garbage")
     with pytest.raises(AudioError):
         pipe.duration_matches(bad, 5.0)
+
+
+def test_unreadable_vault_is_retried_not_declared_full(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Сбой самой проверки места — поправимое условие, а не «карта кончилась».
+
+    Иначе на миг недоступный каталог vault отправлял бы каждое пришедшее
+    сообщение в необратимый FAILED с ответом «освободи место», который ложь.
+    """
+    cfg, store, index, git = env
+    pipe = Pipeline(cfg, store, index, git)
+    pipe.submit_text(1, 100, "текст про докер")
+
+    def unreadable(_path: object) -> shutil._ntuple_diskusage:
+        raise FileNotFoundError("vault недоступен")
+
+    monkeypatch.setattr("tgobsidian.pipeline.shutil.disk_usage", unreadable)
+    result = pipe.drive(1, 100)
+
+    assert result.state is State.RECEIVED
+    assert result.disk_full is False
+    assert result.error is not None
+    # Главное: сообщение осталось в очереди и доиграется само.
+    assert [(m.chat_id, m.message_id) for m in store.pending()] == [(1, 100)]
+
+
+def test_low_space_adopts_the_orphan_instead_of_abandoning_it(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Готовую заметку нельзя похоронить отказом по месту.
+
+    Окно между записью файла и переходом в NOTED — ровно то, для которого
+    существует поиск своей заметки. Проверка места, стоящая до него, отказала бы
+    и ответила «заметка не создана», пока файл лежит в Inbox.
+    """
+    cfg, store, index, git = env
+    pipe = Pipeline(cfg, store, index, git)
+    pipe.submit_text(1, 100, "текст про докер")
+
+    real_set_state = store.set_state
+
+    def crash_on_noted(*args: object, **kwargs: object) -> None:
+        if State.NOTED in args:
+            raise RuntimeError("процесс убит сразу после записи файла")
+        real_set_state(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(store, "set_state", crash_on_noted)
+    with pytest.raises(RuntimeError):
+        pipe.drive(1, 100)
+    monkeypatch.undo()
+
+    orphan = _new_notes(cfg)
+    assert len(orphan) == 1, "файл должен был остаться на диске"
+
+    def almost_full(_path: object) -> shutil._ntuple_diskusage:
+        return shutil._ntuple_diskusage(total=10**9, used=10**9, free=1024)
+
+    monkeypatch.setattr("tgobsidian.pipeline.shutil.disk_usage", almost_full)
+    result = pipe.drive(1, 100)
+
+    assert result.state is State.COMMITTED
+    assert result.disk_full is False
+    assert _new_notes(cfg) == orphan, "вторая заметка появиться не должна"

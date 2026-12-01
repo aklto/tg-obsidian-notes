@@ -1129,3 +1129,40 @@ def test_low_space_adopts_the_orphan_instead_of_abandoning_it(
     assert result.state is State.COMMITTED
     assert result.disk_full is False
     assert _new_notes(cfg) == orphan, "вторая заметка появиться не должна"
+
+
+def test_bot_note_becomes_a_link_target_for_later_messages(env: Env) -> None:
+    """Заметка бота обязана быть достижимой целью ссылки.
+
+    Ключи сопоставления строятся из имени файла, а бот называет файлы датой и
+    латинским слагом: без человеческого заголовка в aliases русская речь не
+    совпала бы с заметкой бота никогда, и граф оставался бы пустым.
+    """
+    cfg, store, index, git = env
+    pipe = Pipeline(cfg, store, index, git)
+
+    pipe.submit_text(1, 100, "цветы лучше лампочек")
+    first = pipe.drive(1, 100)
+    assert first.state is State.COMMITTED
+    assert first.note_rel is not None
+
+    pipe.submit_text(1, 101, "вчера понял, что цветы лучше лампочек, и это важно")
+    second = pipe.drive(1, 101)
+
+    assert second.state is State.COMMITTED
+    target = Path(first.note_rel).stem
+    assert target in second.links, f"ожидалась ссылка на {target}, получено {second.links}"
+    body = (cfg.vault_path / str(second.note_rel)).read_text(encoding="utf-8")
+    assert f"[[{target}]]" in body
+
+
+def test_note_carries_its_human_title_as_alias(env: Env) -> None:
+    cfg, store, index, git = env
+    pipe = Pipeline(cfg, store, index, git)
+    pipe.submit_text(1, 100, "цветы лучше лампочек")
+    result = pipe.drive(1, 100)
+
+    assert result.note_rel is not None
+    text = (cfg.vault_path / result.note_rel).read_text(encoding="utf-8")
+    assert "aliases:" in text
+    assert "цветы лучше лампочек" in text.split("---")[1]

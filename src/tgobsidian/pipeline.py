@@ -537,6 +537,11 @@ class Pipeline:
                 tg_chat_id=msg.chat_id,
                 tg_message_id=msg.message_id,
                 lang=_NOTE_LANG,
+                # Заголовок уходит в aliases, иначе заметка бота не может быть целью
+                # ссылки: ключи сопоставления строятся из имени файла, а бот называет
+                # файлы датой и латинским слагом, с которым русская речь не совпадёт
+                # никогда. Без этой строки граф по заметкам бота остаётся пустым.
+                aliases=(title,),
                 links=links,
                 asr=msg.asr_engine,
                 asr_failed=asr_failed,

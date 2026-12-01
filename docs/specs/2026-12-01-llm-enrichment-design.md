@@ -99,7 +99,9 @@
 }
 ```
 
-**Параметры:** `reasoning.effort: "none"`, таймаут 15 секунд, одна попытка.
+**Параметры:** `reasoning_effort="none"` (параметра `reasoning` в Chat Completions
+установленного SDK нет — проверено на openai 3.60 и 3.61), таймаут 15 секунд,
+одна попытка.
 
 **Что модели сказано в промпте:** связи выбирать только из шортлиста; если
 подходящих нет — вернуть пустой список, а не придумывать; концепт заводить только
@@ -205,14 +207,17 @@ aliases: ["Светодиоды против живых цветов", "цвет
 ошибки, никакого знания о файлах и git.
 
 ```python
-class Enrichment(NamedTuple):
+@dataclass(frozen=True)
+class Enrichment:
     title: str | None
     links: tuple[str, ...]
     new_concepts: tuple[str, ...]
 
+
 class Enricher(Protocol):
-    def enrich(self, transcript: str, candidates: Sequence[str],
-               concepts: Sequence[str]) -> Enrichment: ...
+    def enrich(
+        self, transcript: str, candidates: Sequence[str], concepts: Sequence[str]
+    ) -> Enrichment: ...
 ```
 
 Валидация живёт не в `enrich.py`, а в `pipeline.py`: она требует индекса и Store,

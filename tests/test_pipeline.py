@@ -2164,3 +2164,77 @@ def test_concept_write_failure_does_not_defer_the_note(
     pipe.submit_text(123456789, 102, "и ещё про базу")
     pipe.drive(123456789, 102)
     assert (cfg.vault_path / cfg.concepts_dir / "PostgreSQL.md").is_file()
+
+
+def test_a_concept_file_written_before_a_crash_still_gets_committed(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Окно между записью файла концепта и переходом в NOTED.
+
+    Без сбора путей на подхвате файл концепта оставался вне git навсегда: подхват
+    возвращал пустой список, а следующее упоминание видело target.exists() и
+    пропускало его. На Pi ссылка резолвилась, на маке нет.
+    """
+    cfg, store, index, git = env
+    enricher = FakeEnricher(Enrichment("Про базы", (), ("PostgreSQL",)))
+    pipe = Pipeline(cfg, store, index, git, enricher=enricher)
+
+    pipe.submit_text(123456789, 100, "ставил базу данных")
+    pipe.drive(123456789, 100)
+
+    pipe.submit_text(123456789, 101, "опять возился с базой")
+    real = store.set_state
+
+    def crash_on_noted(*args: object, **kwargs: object) -> None:
+        if State.NOTED in args:
+            raise RuntimeError("убит после записи файлов")
+        real(*args, **kwargs)  # type: ignore[arg-type]
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "set_state", crash_on_noted)
+        with pytest.raises(RuntimeError):
+            pipe.drive(123456789, 101)
+
+    concept = cfg.vault_path / cfg.concepts_dir / "PostgreSQL.md"
+    assert concept.is_file(), "файл концепта должен был быть записан до падения"
+
+    result = pipe.drive(123456789, 101)
+    assert result.state is State.COMMITTED
+
+    tracked = subprocess.run(
+        ["git", "ls-files", cfg.concepts_dir],
+        cwd=cfg.vault_path,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.split()
+    assert tracked, "файл концепта остался вне git"
+
+    untracked = subprocess.run(
+        ["git", "ls-files", "--others", "--exclude-standard"],
+        cwd=cfg.vault_path,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.split()
+    assert untracked == [], f"в vault остались неотслеживаемые файлы: {untracked}"
+
+
+def test_adoption_without_concepts_commits_only_the_note(env: Env) -> None:
+    """Сбор путей не должен тащить в коммит лишнее, когда концептов не было."""
+    cfg, store, index, git = env
+    enricher = FakeEnricher(Enrichment("Заголовок", (), ()))
+    pipe = Pipeline(cfg, store, index, git, enricher=enricher)
+    pipe.submit_text(123456789, 100, "цветы лучше лампочек")
+    result = pipe.drive(123456789, 100)
+
+    names = subprocess.run(
+        ["git", "show", "--name-only", "--format=", "HEAD"],
+        cwd=cfg.vault_path,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.splitlines()
+    files = [line for line in names if line.strip()]
+    assert len(files) == 1, files
+    assert str(result.note_rel) in files[0]

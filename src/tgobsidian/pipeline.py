@@ -698,9 +698,14 @@ class Pipeline:
             rel = str(existing.relative_to(self._cfg.vault_path))
             digest = hashlib.sha256(existing.read_bytes()).hexdigest()
             links = self._links_in(rel)
-            # Концепты не пересчитываются: эта заметка уже была записана, и повторный
+            # Концепты не пересчитываются: заметка уже была записана, и повторный
             # bump_concept создал бы файл раньше настоящего второго упоминания.
-            concept_paths: tuple[str, ...] = ()
+            # Но их ПУТИ собрать обязательно: если прошлый проход успел записать
+            # файл концепта и упал до перехода в NOTED, этот файл остался вне git
+            # навсегда — следующее упоминание увидит target.exists() и пропустит
+            # его. Коммит уже закоммиченного файла безвреден: commit_paths
+            # проверяет diff --cached и выходит, когда нечего коммитить.
+            concept_paths: tuple[str, ...] = self._own_concept_paths(msg)
         else:
             # Проверка места — после поиска своей заметки, а не до: в окне между
             # записью файла и переходом в NOTED заметка уже лежит на диске, и
@@ -808,6 +813,24 @@ class Pipeline:
             self._store.set_concept_note(name, rel)
             created.append(rel)
         return tuple(created)
+
+    def _own_concept_paths(self, msg: Message) -> tuple[str, ...]:
+        """Пути файлов концептов, которые этот ответ модели мог создать.
+
+        Нужен только на подхвате: закрывает окно между записью файла концепта и
+        переходом в NOTED. Имена читаются из сохранённого ответа, а не из таблицы
+        концептов, потому что в таблице нет связи «концепт — сообщение», а в ответе
+        есть. Возвращаются только существующие файлы.
+        """
+        enriched = validate_enrichment(
+            msg.enrichment, self._index, self._cfg.max_links_per_note
+        )
+        paths: list[str] = []
+        for name in enriched.new_concepts:
+            candidate = self._cfg.vault_path / self._cfg.concepts_dir / f"{name}.md"
+            if candidate.is_file():
+                paths.append(str(candidate.relative_to(self._cfg.vault_path)))
+        return tuple(paths)
 
     def _commit_and_push(
         self, msg: Message, extra_paths: tuple[str, ...] = ()

@@ -1597,3 +1597,92 @@ def test_model_links_appear_in_the_note(env: Env) -> None:
     result = pipe.drive(123456789, 100)
     text = (cfg.vault_path / str(result.note_rel)).read_text(encoding="utf-8")
     assert "[[Docker]]" in text
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "Re\ud800dis",
+        "Re\x00dis",
+        "Re\rdis",
+        "Re\tdis",
+        "Re\x7fdis",
+        "Re​dis",
+        "Re‎dis",
+        "Re⁠dis",
+        "Re⁦dis",
+        "Re­dis",
+        "Re؜dis",
+        "Re‪dis",
+        "Re‭dis",
+        "Re‮dis",
+        "Re﻿dis",
+        "Re dis",
+        "Re dis",
+        "Что такое Redis?",
+        "Redis*",
+        'Redis"',
+        "Redis<x>",
+        "C#",
+    ],
+)
+def test_validation_refuses_names_a_file_or_a_link_cannot_carry(env: Env, name: str) -> None:
+    """По одному входу на символ: общий список не отличает причину отказа.
+
+    Одиночный суррогат — самый опасный: write_text бросает на нём UnicodeEncodeError,
+    а это ValueError, не OSError, и в конвейере его не ловит никто. Невидимые символы
+    дают файл, неотличимый на глаз от настоящего. "C#" отбрасывается верно: [[C#]] в
+    Obsidian означает ссылку на заголовок.
+    """
+    _cfg, _store, index, _git = env
+    index.rebuild()
+    raw = json.dumps({"title": "т", "links": [], "new_concepts": [name]}, ensure_ascii=False)
+    assert validate_enrichment(raw, index, budget=5).new_concepts == ()
+
+
+def test_validation_normalizes_a_concept_name_to_nfc(env: Env) -> None:
+    """Мутация NFC в имени концепта выживала: теста на NFD-имя НОВОГО концепта не было."""
+    import unicodedata
+
+    _cfg, _store, index, _git = env
+    index.rebuild()
+    nfd = unicodedata.normalize("NFD", "Йогурт")
+    assert nfd != "Йогурт"
+    raw = json.dumps({"title": "т", "links": [], "new_concepts": [nfd]}, ensure_ascii=False)
+    assert validate_enrichment(raw, index, budget=5).new_concepts == ("Йогурт",)
+
+
+def test_validation_normalizes_the_title_to_nfc(env: Env) -> None:
+    """Мутация NFC в заголовке тоже выживала."""
+    import unicodedata
+
+    _cfg, _store, index, _git = env
+    index.rebuild()
+    nfd = unicodedata.normalize("NFD", "Йога по утрам")
+    raw = json.dumps({"title": nfd, "links": [], "new_concepts": []}, ensure_ascii=False)
+    assert validate_enrichment(raw, index, budget=5).title == "Йога по утрам"
+
+
+def test_validation_keeps_the_last_suggestion_inside_the_cap(env: Env) -> None:
+    """Срез фиксировался только сверху: мутации 100→99 и 100→50 выживали."""
+    _cfg, _store, index, _git = env
+    index.rebuild()
+    concepts = [f"Концепт{i:03d}" for i in range(99)] + ["Последний"]
+    raw = json.dumps({"title": "т", "links": [], "new_concepts": concepts}, ensure_ascii=False)
+    result = validate_enrichment(raw, index, budget=100)
+    assert len(result.new_concepts) == 100
+    assert result.new_concepts[-1] == "Последний"
+
+
+def test_validation_drops_a_name_the_index_cannot_tokenize(env: Env) -> None:
+    """Предел токенайзера, а не решение про языки: пустой ключ — не концепт.
+
+    Закрепляет настоящее правило вместо прежней мёртвой проверки на буквы и цифры.
+    """
+    _cfg, _store, index, _git = env
+    index.rebuild()
+    raw = json.dumps(
+        {"title": "т", "links": [], "new_concepts": ["日本語", "--", "++"]},
+        ensure_ascii=False,
+    )
+    assert validate_enrichment(raw, index, budget=5).new_concepts == ()

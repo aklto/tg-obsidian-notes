@@ -104,14 +104,20 @@ ssh $PI "cd $APP && test -f .env || cp .env.example .env && chmod 600 .env && ls
 попадать имя пользователя и домашние пути.
 
 ```bash
-ssh $PI "cd $APP && sed -e \"s|__USER__|\$(whoami)|g\" -e \"s|__APP_DIR__|\$HOME/tg-obsidian|g\" deploy/tg-obsidian.service.template > deploy/tg-obsidian.service && cat deploy/tg-obsidian.service"
+ssh $PI "cd $APP && sed -e \"s|__USER__|\$(whoami)|g\" -e \"s|__APP_DIR__|\$HOME/tg-obsidian|g\" -e \"s|__TZ__|<твоя зона, например Europe/Berlin>|g\" deploy/tg-obsidian.service.template > deploy/tg-obsidian.service && cat deploy/tg-obsidian.service"
 ```
 
 ```bash
 ssh $PI "sudo cp $APP/deploy/tg-obsidian.service /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable --now tg-obsidian && sleep 3 && systemctl is-active tg-obsidian"
 ```
 
-Две настройки в шаблоне стоят не по умолчанию, и обе намеренно:
+`__TZ__` — зона владельца, а не зона Pi. Имя файла заметки и поле `created`
+берутся из локального времени процесса, так что Pi в чужой зоне выдала бы заметке
+чужую дату; при разнице в полсуток — ещё и чужой день, и порядок в `Inbox`
+перестал бы соответствовать тому, когда ты говорил. Проверить, что подставилось:
+`systemctl show tg-obsidian -p Environment`.
+
+Три настройки в шаблоне стоят не по умолчанию, и все намеренно:
 
 - `TMPDIR` указывает на диск, а не на `/tmp`. На Debian 13 `/tmp` — это tmpfs,
   то есть оперативная память, и промежуточный звук длинного голосового способен

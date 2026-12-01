@@ -18,21 +18,28 @@ class FakeChoice:
 
 
 class FakeCompletion:
-    def __init__(self, content: str | None) -> None:
-        self.choices = [FakeChoice(content)]
+    def __init__(self, content: str | None, *, empty_choices: bool = False) -> None:
+        self.choices: list[FakeChoice] = [] if empty_choices else [FakeChoice(content)]
 
 
 class FakeCompletions:
-    def __init__(self, content: str | None = None, error: Exception | None = None) -> None:
+    def __init__(
+        self,
+        content: str | None = None,
+        error: Exception | None = None,
+        *,
+        empty_choices: bool = False,
+    ) -> None:
         self._content = content
         self._error = error
+        self._empty_choices = empty_choices
         self.calls: list[dict[str, Any]] = []
 
     def create(self, **kwargs: Any) -> FakeCompletion:
         self.calls.append(kwargs)
         if self._error is not None:
             raise self._error
-        return FakeCompletion(self._content)
+        return FakeCompletion(self._content, empty_choices=self._empty_choices)
 
 
 class FakeChat:
@@ -41,14 +48,23 @@ class FakeChat:
 
 
 class FakeClient:
-    def __init__(self, content: str | None = None, error: Exception | None = None) -> None:
-        self.chat = FakeChat(FakeCompletions(content, error))
+    def __init__(
+        self,
+        content: str | None = None,
+        error: Exception | None = None,
+        *,
+        empty_choices: bool = False,
+    ) -> None:
+        self.chat = FakeChat(FakeCompletions(content, error, empty_choices=empty_choices))
 
 
 def make(
-    content: str | None = None, error: Exception | None = None
+    content: str | None = None,
+    error: Exception | None = None,
+    *,
+    empty_choices: bool = False,
 ) -> tuple[OpenAiEnricher, FakeClient]:
-    client = FakeClient(content, error)
+    client = FakeClient(content, error, empty_choices=empty_choices)
     return OpenAiEnricher("k", client=client), client
 
 
@@ -75,9 +91,16 @@ def test_broken_json_becomes_enrich_error() -> None:
         enricher.enrich("текст", [], [])
 
 
-def test_empty_answer_becomes_enrich_error() -> None:
-    enricher, _ = make("")
-    with pytest.raises(EnrichError):
+@pytest.mark.parametrize("content", ["", None])
+def test_answer_without_text_becomes_enrich_error(content: str | None) -> None:
+    """И пустая строка, и None идут одной ветвью `if not raw`.
+
+    Сверяется текст, а не только тип: без этой ветки None дошёл бы до json.loads и
+    стал бы EnrichError с невнятным «TypeError», то есть проверка на тип прошла бы и
+    со сломанным кодом.
+    """
+    enricher, _ = make(content)
+    with pytest.raises(EnrichError, match="пустой ответ"):
         enricher.enrich("текст", [], [])
 
 
@@ -116,10 +139,18 @@ def test_missing_fields_are_a_failure(answer: str) -> None:
         enricher.enrich("текст", [], [])
 
 
-def test_empty_choices_becomes_enrich_error() -> None:
-    enricher, client = make('{"title": "т", "links": [], "new_concepts": []}')
-    client.chat.completions._content = None  # type: ignore[attr-defined]
-    with pytest.raises(EnrichError):
+def test_answer_without_choices_becomes_enrich_error() -> None:
+    """Отдельная ветка `if not choices`: прежний тест её не трогал, хотя назывался так.
+
+    Он подменял content на None и попадал в `if not raw`, то есть имя лгало, а ветка
+    оставалась непокрытой. Тест с ложным именем хуже отсутствующего: читатель считает
+    ветку проверенной.
+    """
+    enricher, _ = make(empty_choices=True)
+    # Проверка именно текста: без явной ветки IndexError всё равно стал бы
+    # EnrichError, поэтому `pytest.raises(EnrichError)` прошёл бы и со сломанным
+    # кодом. Смысл ветки — внятная причина в журнале, её и проверяем.
+    with pytest.raises(EnrichError, match="без choices"):
         enricher.enrich("текст", [], [])
 
 

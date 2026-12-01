@@ -1,0 +1,34 @@
+# Шаблон, а не готовый юнит: репозиторий публичный, поэтому имя пользователя и
+# домашние пути сюда не коммитятся. Реальный юнит генерируется из шаблона на шаге
+# установки (см. docs/deploy.md) и лежит в .gitignore.
+[Unit]
+Description=Telegram to Obsidian bot
+After=network-online.target
+Wants=network-online.target
+# По умолчанию systemd останавливает юнит после 5 перезапусков за 10 секунд и
+# больше не трогает его — бот оказался бы молча мёртв. Окно расширено, чтобы
+# цикл падений был заметен в логах, а не оборвался тишиной.
+StartLimitIntervalSec=300
+StartLimitBurst=20
+
+[Service]
+Type=simple
+User=__USER__
+WorkingDirectory=__APP_DIR__
+Environment=PYTHONPATH=__APP_DIR__/src
+Environment=PYTHONUNBUFFERED=1
+# /tmp на Debian 13 — tmpfs, то есть оперативная память. Промежуточный PCM
+# длинного голосового там способен выесть RAM на Pi, поэтому временные файлы
+# уходят на диск.
+Environment=TMPDIR=__APP_DIR__/tmp
+EnvironmentFile=__APP_DIR__/.env
+ExecStartPre=/bin/mkdir -p __APP_DIR__/tmp
+ExecStart=__APP_DIR__/.venv/bin/python -m tgobsidian
+Restart=always
+RestartSec=5
+MemoryMax=1500M
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

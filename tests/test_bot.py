@@ -277,7 +277,7 @@ def test_resume_interval_is_a_minute() -> None:
 
 
 def test_log_formatter_redacts_token_in_message_and_traceback() -> None:
-    fmt = _RedactingFormatter(CFG.tg_token, "%(message)s")
+    fmt = _RedactingFormatter((CFG.tg_token,), "%(message)s")
     try:
         raise RuntimeError(f"url /bot{CFG.tg_token}/getUpdates")
     except RuntimeError:
@@ -286,7 +286,17 @@ def test_log_formatter_redacts_token_in_message_and_traceback() -> None:
         )
     out = fmt.format(record)
     assert CFG.tg_token not in out
-    assert "[token]" in out
+    assert "[скрыто]" in out
+
+
+def test_log_formatter_redacts_the_openai_key_too() -> None:
+    fmt = _RedactingFormatter((CFG.tg_token, "sk-live-key"), "%(message)s")
+    record = logging.LogRecord(
+        "x", logging.ERROR, __file__, 1, "auth %s and %s", (CFG.tg_token, "sk-live-key"), None
+    )
+    out = fmt.format(record)
+    assert "sk-live-key" not in out
+    assert CFG.tg_token not in out
 
 
 async def test_submit_failure_gets_fixed_reply_without_exception_text() -> None:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+from collections.abc import Iterable
 
 from .asr import Asr, OpenAiAsr
 from .bot import run
@@ -16,14 +17,21 @@ from .vaultgit import VaultGit
 
 
 class _RedactingFormatter(logging.Formatter):
-    """Вырезает токен из итоговой строки лога, включая текст traceback."""
+    """Вырезает известные секреты из итоговой строки лога, включая traceback.
 
-    def __init__(self, secret: str, fmt: str) -> None:
+    Секретов два, не один: ключ OpenAI попадает в сообщения об ошибках SDK так же
+    легко, как токен бота — в URL Telegram.
+    """
+
+    def __init__(self, secrets: Iterable[str], fmt: str) -> None:
         super().__init__(fmt)
-        self._secret = secret
+        self._secrets = tuple(s for s in secrets if s)
 
     def format(self, record: logging.LogRecord) -> str:
-        return super().format(record).replace(self._secret, "[token]")
+        text = super().format(record)
+        for secret in self._secrets:
+            text = text.replace(secret, "[скрыто]")
+        return text
 
 
 def main() -> None:
@@ -31,7 +39,10 @@ def main() -> None:
 
     handler = logging.StreamHandler()
     handler.setFormatter(
-        _RedactingFormatter(cfg.tg_token, "%(asctime)s %(levelname)s %(name)s %(message)s")
+        _RedactingFormatter(
+            (cfg.tg_token, cfg.openai_api_key or ""),
+            "%(asctime)s %(levelname)s %(name)s %(message)s",
+        )
     )
     logging.basicConfig(level=logging.INFO, handlers=[handler])
     log = logging.getLogger("tgobsidian")

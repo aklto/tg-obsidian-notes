@@ -258,7 +258,12 @@ class Pipeline:
         return results
 
     def obsidian_uri(self, note_rel: str) -> str:
-        vault = quote(self._cfg.vault_path.name, safe="")
+        """Ссылка открывается на маке, поэтому имя vault берётся из настройки.
+
+        Каталог клона на Pi может называться иначе, чем папка vault у владельца,
+        и тогда ссылка молча не открывала бы ничего.
+        """
+        vault = quote(self._cfg.obsidian_vault_name, safe="")
         file_ = quote(note_rel, safe="")
         return f"obsidian://open?vault={vault}&file={file_}"
 
@@ -372,7 +377,7 @@ class Pipeline:
             msg.message_id,
             State.TRANSCRIBED,
             transcript=transcript.text,
-            enrichment=transcript.engine,
+            asr_engine=transcript.engine,
             last_error=None,
             attempts=0,
         )
@@ -491,7 +496,9 @@ class Pipeline:
     def _write(self, msg: Message) -> tuple[Message, tuple[str, ...]]:
         transcript = msg.transcript or ""
         # Время берётся из строки приёма, а не из часов: у повтора то же имя файла.
-        created = datetime.fromisoformat(msg.received_at).astimezone()
+        # Строка уже локализована в Store, второго преобразования зоны здесь нет:
+        # иначе имя файла зависело бы от зоны процесса на момент чтения.
+        created = datetime.fromisoformat(msg.received_at)
         asr_failed = _asr_failed(msg)
         title = title_from_transcript(transcript) if transcript else "Голосовая заметка"
         filename = note_filename(created, title)
@@ -514,7 +521,7 @@ class Pipeline:
                 tg_message_id=msg.message_id,
                 lang=_NOTE_LANG,
                 links=links,
-                asr=msg.enrichment,
+                asr=msg.asr_engine,
                 asr_failed=asr_failed,
                 audio_file=msg.audio_path,
                 forwarded_from=msg.forwarded_from,

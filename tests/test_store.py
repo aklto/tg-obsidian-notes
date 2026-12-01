@@ -1,4 +1,5 @@
 from collections.abc import Iterator
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -143,3 +144,21 @@ def test_set_concept_note_does_not_reset_the_counter(store: Store):
 def test_bump_tag_counts_notes(store: Store):
     assert store.bump_tag("docker") == 1
     assert store.bump_tag("docker") == 2
+
+
+def test_received_at_is_stored_already_localised(store: Store):
+    store.add_message(1, 100, transcript="текст")
+    msg = store.get(1, 100)
+    assert msg is not None
+    stored = datetime.fromisoformat(msg.received_at)
+    assert stored.utcoffset() == datetime.now().astimezone().utcoffset()
+
+
+def test_asr_engine_is_its_own_column(store: Store):
+    store.add_message(1, 100, audio_path="voice_1_100.ogg")
+    store.set_state(1, 100, State.TRANSCRIBED, transcript="текст", asr_engine="gpt-transcribe")
+    msg = store.get(1, 100)
+    assert msg is not None
+    assert msg.asr_engine == "gpt-transcribe"
+    # enrichment остаётся свободным под JSON от LLM в фазе 3.
+    assert msg.enrichment is None

@@ -97,6 +97,17 @@ def test_default_audio_dir_inside_the_vault_is_an_error():
         load_config(BASE | {"DB_PATH": "/tmp/vault/state/state.db"})
 
 
+def test_vault_name_defaults_to_the_clone_directory_name():
+    cfg = load_config(BASE)
+    assert cfg.vault_name is None
+    assert cfg.obsidian_vault_name == "vault"
+
+
+def test_vault_name_is_taken_from_the_environment():
+    cfg = load_config(BASE | {"VAULT_NAME": "Мой vault"})
+    assert cfg.obsidian_vault_name == "Мой vault"
+
+
 def test_paths_are_path_objects():
     cfg = load_config(BASE)
     assert cfg.vault_path == Path("/tmp/vault")

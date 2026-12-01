@@ -2,7 +2,9 @@ import logging
 import shutil
 import subprocess
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
+from urllib.parse import quote
 
 import pytest
 
@@ -197,6 +199,44 @@ def test_obsidian_uri_encodes_path(env: Env) -> None:
     assert uri.startswith("obsidian://open?vault=")
     assert "%20" in uri
     assert " " not in uri
+
+
+def test_obsidian_uri_uses_the_configured_vault_name(env: Env) -> None:
+    cfg, store, index, git = env
+    named = replace(cfg, vault_name="Заметки")
+    uri = Pipeline(named, store, index, git).obsidian_uri("Inbox/a.md")
+    assert f"vault={quote('Заметки', safe='')}" in uri
+    # Имя каталога клона на Pi в ссылку не попадает.
+    assert f"vault={cfg.vault_path.name}" not in uri
+
+
+def test_note_filename_follows_the_stored_offset_not_the_local_one(env: Env) -> None:
+    cfg, store, index, git = env
+    pipe = Pipeline(cfg, store, index, git)
+    pipe.submit_text(1, 100, "текст")
+    store._conn.execute(
+        "UPDATE messages SET received_at=? WHERE chat_id=1 AND message_id=100",
+        ("2020-01-01T12:00:00+05:45",),
+    )
+    result = pipe.drive(1, 100)
+    assert result.note_rel is not None
+    # Имя собрано из сохранённого времени, а не пересчитано в зону процесса.
+    assert Path(result.note_rel).name.startswith("2020-01-01 1200")
+
+
+def test_engine_is_recorded_outside_the_enrichment_column(env: Env, tmp_path: Path) -> None:
+    cfg, store, index, git = env
+    pipe = Pipeline(cfg, store, index, git, asr=_ok())
+    pipe.submit_voice(1, 200, _tone(tmp_path / "voice.ogg"))
+    result = pipe.drive(1, 200)
+    msg = store.get(1, 200)
+    assert msg is not None
+    assert msg.asr_engine == "gpt-transcribe"
+    assert msg.enrichment is None
+    assert result.note_rel is not None
+    assert "asr: gpt-transcribe" in (cfg.vault_path / result.note_rel).read_text(
+        encoding="utf-8"
+    )
 
 
 def test_plain_git_error_is_retryable_not_a_halt(

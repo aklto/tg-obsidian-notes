@@ -22,6 +22,8 @@ class Config:
     # вне vault: внутри его втянул бы в историю либо бот, либо автокоммит
     # obsidian-git на маке, а решение владельца — аудио в репозиторий не коммитить.
     audio_dir: Path | None = None
+    # Имя vault для ссылок obsidian://. None означает «как называется каталог клона».
+    vault_name: str | None = None
     inbox_dir: str = "Inbox"
     concepts_dir: str = "Concepts"
     maps_dir: str = "Maps"
@@ -34,6 +36,11 @@ class Config:
     def audio_path(self) -> Path:
         """Каталог записей: заданный явно или подкаталог рядом с файлом базы."""
         return self.audio_dir if self.audio_dir is not None else self.db_path.parent / "audio"
+
+    @property
+    def obsidian_vault_name(self) -> str:
+        """Имя vault, которое ждёт Obsidian на маке."""
+        return self.vault_name or self.vault_path.name
 
 
 def _required(env: Mapping[str, str], key: str) -> str:
@@ -60,6 +67,7 @@ def load_config(env: Mapping[str, str]) -> Config:
     db = Path(_required(env, "DB_PATH"))
     api_key = (env.get("OPENAI_API_KEY") or "").strip() or None
     raw_audio = (env.get("AUDIO_DIR") or "").strip()
+    vault_name = (env.get("VAULT_NAME") or "").strip() or None
     cfg = Config(
         tg_token=token,
         allowed_chat_ids=chat_ids,
@@ -67,6 +75,7 @@ def load_config(env: Mapping[str, str]) -> Config:
         db_path=db,
         openai_api_key=api_key,
         audio_dir=Path(raw_audio) if raw_audio else None,
+        vault_name=vault_name,
     )
     # Проверка структурная, а не стилистическая: внутри vault запись рано или поздно
     # окажется в истории репозитория заметок, и отменить это уже нельзя.

@@ -24,7 +24,10 @@ select = ["E", "F", "W", "I", "N", "UP", "B", "C4", "SIM", "RET", "PTH", "RUF"]
 # неотличима от латинских. Это суть таблицы, а не ошибка.
 "src/tgobsidian/notes.py" = ["RUF001", "RUF002", "RUF003"]
 # В index.py кириллица в регулярках и в нормализации — по той же причине.
-"src/tgobsidian/index.py" = ["RUF001"]
+"src/tgobsidian/index.py" = ["RUF001", "RUF002", "RUF003"]
+# Русские докстринги и комментарии store.py и __main__.py — по той же причине.
+"src/tgobsidian/store.py" = ["RUF001", "RUF002", "RUF003"]
+"src/tgobsidian/__main__.py" = ["RUF001", "RUF002", "RUF003"]
 # В vaultgit.py русский текст в докстринге, комментарии и сообщениях об ошибках содержит
 # буквы, визуально неотличимые от латинских.
 "src/tgobsidian/vaultgit.py" = ["RUF001", "RUF002", "RUF003"]

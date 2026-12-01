@@ -9,8 +9,11 @@
   идемпотентность: add_message возвращает False на повторе и ничего не меняет;
 - isolation_level=None (autocommit), WAL и synchronous=FULL: каждый переход
   состояния фиксируется на диске отдельно и переживает аварийное завершение;
-- время хранится ISO-строкой в UTC, объекты datetime в запросы не передаются
-  (встроенные адаптеры sqlite3 для datetime объявлены устаревшими);
+- время хранится ISO-строкой уже в локальной зоне, объекты datetime в запросы не
+  передаются (встроенные адаптеры sqlite3 для datetime объявлены устаревшими).
+  Локальная зона, а не UTC, потому что из этой строки собирается имя файла заметки:
+  при хранении в UTC имя зависело бы от зоны процесса на момент чтения, и повторная
+  запись в другой зоне дала бы второй файл на то же сообщение;
 - set_state отклоняет неизвестные имена полей ValueError, чтобы опечатка не
   превращалась в молчаливую потерю записи.
 """
@@ -31,7 +34,8 @@ CREATE TABLE IF NOT EXISTS messages (
   received_at  TEXT    NOT NULL,
   audio_path   TEXT,
   transcript   TEXT,
-  enrichment   TEXT,
+  enrichment   TEXT,    -- JSON ответа LLM, как получен (фаза 3)
+  asr_engine   TEXT,    -- движок распознавания, отдельно от enrichment
   note_path    TEXT,
   note_hash    TEXT,
   forwarded_from TEXT,  -- автор пересланного сообщения, если это форвард
@@ -72,6 +76,7 @@ class Message:
     audio_path: str | None = None
     transcript: str | None = None
     enrichment: str | None = None
+    asr_engine: str | None = None
     note_path: str | None = None
     note_hash: str | None = None
     forwarded_from: str | None = None
@@ -83,6 +88,7 @@ _UPDATABLE = {
     "audio_path",
     "transcript",
     "enrichment",
+    "asr_engine",
     "note_path",
     "note_hash",
     "forwarded_from",
@@ -123,7 +129,7 @@ class Store:
                 chat_id,
                 message_id,
                 State.RECEIVED.value,
-                datetime.now(UTC).isoformat(),
+                datetime.now().astimezone().isoformat(),
                 transcript,
                 audio_path,
                 forwarded_from,

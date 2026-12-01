@@ -119,3 +119,38 @@ def test_each_required_key_is_checked(missing: str):
     env = {k: v for k, v in BASE.items() if k != missing}
     with pytest.raises(ConfigError, match=missing):
         load_config(env)
+
+
+def test_llm_defaults_are_applied():
+    cfg = load_config(BASE)
+    assert cfg.llm_model == "gpt-6-luna"
+    assert cfg.llm_timeout_s == 15.0
+
+
+def test_llm_model_can_be_overridden():
+    assert load_config(BASE | {"LLM_MODEL": "другая"}).llm_model == "другая"
+
+
+def test_blank_llm_model_falls_back_to_default():
+    assert load_config(BASE | {"LLM_MODEL": "   "}).llm_model == "gpt-6-luna"
+
+
+def test_timeout_can_be_overridden():
+    assert load_config(BASE | {"LLM_TIMEOUT_S": "7.5"}).llm_timeout_s == 7.5
+
+
+def test_non_numeric_timeout_is_refused():
+    with pytest.raises(ConfigError, match="LLM_TIMEOUT_S"):
+        load_config(BASE | {"LLM_TIMEOUT_S": "скоро"})
+
+
+def test_non_positive_timeout_is_refused():
+    with pytest.raises(ConfigError, match="LLM_TIMEOUT_S"):
+        load_config(BASE | {"LLM_TIMEOUT_S": "0"})
+
+
+def test_non_finite_timeout_is_refused():
+    """float("nan") <= 0 — это False, поэтому без isfinite nan прошёл бы проверку."""
+    for value in ["nan", "inf", "-inf"]:
+        with pytest.raises(ConfigError, match="LLM_TIMEOUT_S"):
+            load_config(BASE | {"LLM_TIMEOUT_S": value})

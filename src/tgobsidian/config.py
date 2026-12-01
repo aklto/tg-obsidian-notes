@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -31,6 +32,13 @@ class Config:
     git_author_email: str = "bot@localhost"
     max_links_per_note: int = 5
     asr_model: str = "gpt-transcribe"
+    # Самая дешёвая из живых моделей своего класса на 01.12.2026: $0.10/$0.50 за 1M
+    # токенов. Пятое поколение дороже, а единственная дешёвая из него отключается
+    # 11.12.2026 (спека фазы 3, раздел 3). Меняется одной переменной окружения.
+    llm_model: str = "gpt-6-luna"
+    # Жёсткий потолок: заметка не должна ждать модель. Не ответила — пишем без
+    # обогащения и больше не пробуем.
+    llm_timeout_s: float = 15.0
 
     @property
     def audio_path(self) -> Path:
@@ -68,6 +76,18 @@ def load_config(env: Mapping[str, str]) -> Config:
     api_key = (env.get("OPENAI_API_KEY") or "").strip() or None
     raw_audio = (env.get("AUDIO_DIR") or "").strip()
     vault_name = (env.get("VAULT_NAME") or "").strip() or None
+    llm_model = (env.get("LLM_MODEL") or "").strip() or "gpt-6-luna"
+    raw_timeout = (env.get("LLM_TIMEOUT_S") or "").strip()
+    try:
+        llm_timeout = float(raw_timeout) if raw_timeout else 15.0
+    except ValueError as exc:
+        raise ConfigError(f"LLM_TIMEOUT_S не число: {raw_timeout!r}") from exc
+    # isfinite обязателен: float("nan") <= 0 даёт False, то есть nan и inf прошли бы
+    # проверку на положительность и уехали в таймаут HTTP-клиента.
+    if not math.isfinite(llm_timeout) or llm_timeout <= 0:
+        raise ConfigError(
+            f"LLM_TIMEOUT_S должен быть положительным числом, получено {raw_timeout!r}"
+        )
     cfg = Config(
         tg_token=token,
         allowed_chat_ids=chat_ids,
@@ -76,6 +96,8 @@ def load_config(env: Mapping[str, str]) -> Config:
         openai_api_key=api_key,
         audio_dir=Path(raw_audio) if raw_audio else None,
         vault_name=vault_name,
+        llm_model=llm_model,
+        llm_timeout_s=llm_timeout,
     )
     # Проверка структурная, а не стилистическая: внутри vault запись рано или поздно
     # окажется в истории репозитория заметок, и отменить это уже нельзя.

@@ -170,6 +170,10 @@ def _yaml_list(values: tuple[str, ...]) -> str:
 def render_note(content: NoteContent) -> str:
     head: list[str] = [
         "---",
+        # Заголовок в свойствах, а не только в теле: Obsidian показывает в графе и
+        # на вкладках имя файла, а оно у заметок бота техническое. Плагин, умеющий
+        # подставлять заголовок, читает именно это свойство.
+        f"title: {_yaml_scalar(_one_line(content.title))}",
         f"created: {content.created.isoformat()}",
         "source: telegram",
         f"tg_chat_id: {content.tg_chat_id}",

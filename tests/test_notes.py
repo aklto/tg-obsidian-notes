@@ -219,7 +219,9 @@ def test_render_note_quotes_unsafe_frontmatter_values(value: str, quoted: str):
     text = _note(forwarded_from=value)
     head = text.split("\n---\n")[0]
     assert f"forwarded_from: {quoted}" in head
-    assert len(head.splitlines()) == 7
+    # Значение обязано остаться на одной строке: перевод строки внутри него
+    # разорвал бы frontmatter и сделал бы остаток текста новым свойством.
+    assert len(head.splitlines()) == 8
     assert not any(ch in head for ch in "\u0085\u2028\u2029")
 
 
@@ -284,7 +286,8 @@ def test_body_identical_to_title_is_not_repeated() -> None:
             lang="ru",
         )
     )
-    assert text.count("цветы лучше лампочек") == 1, text
+    body = text.split("\n---\n", 1)[1]
+    assert body.count("цветы лучше лампочек") == 1, text
 
 
 def test_body_that_differs_from_title_is_kept() -> None:
@@ -299,7 +302,8 @@ def test_body_that_differs_from_title_is_kept() -> None:
         )
     )
     assert "потому что их не надо вкручивать" in text
-    assert text.count("цветы лучше лампочек") == 2
+    body = text.split("\n---\n", 1)[1]
+    assert body.count("цветы лучше лампочек") == 2
 
 
 def test_body_equal_to_title_still_leaves_the_audio_notice() -> None:
@@ -315,4 +319,72 @@ def test_body_equal_to_title_still_leaves_the_audio_notice() -> None:
         )
     )
     assert "voice_1_2.ogg" in text
-    assert text.count("привет") == 1
+    body = text.split("\n---\n", 1)[1]
+    assert body.count("привет") == 1
+
+
+def _head_of(title: str) -> str:
+    text = render_note(
+        NoteContent(
+            title=title,
+            body="тело",
+            created=DT,
+            tg_chat_id=1,
+            tg_message_id=1,
+            lang="ru",
+        )
+    )
+    return text.split("\n---\n", 1)[0]
+
+
+def test_title_goes_into_frontmatter_as_well_as_the_heading() -> None:
+    """Obsidian показывает в графе имя файла; заголовок он берёт из свойств."""
+    text = render_note(
+        NoteContent(
+            title="Сосиски на завтра",
+            body="Я хочу сосисок завтра",
+            created=DT,
+            tg_chat_id=1,
+            tg_message_id=1,
+            lang="ru",
+        )
+    )
+    head, _, rest = text.partition("\n---\n")
+    assert "title: Сосиски на завтра" in head
+    assert "# Сосиски на завтра" in rest
+
+
+def test_title_in_frontmatter_is_quoted_when_yaml_would_misread_it() -> None:
+    assert 'title: "12:30"' in _head_of("12:30")
+    assert 'title: "Иван: план"' in _head_of("Иван: план")
+    assert 'title: "yes"' in _head_of("yes")
+
+
+def test_title_in_frontmatter_stays_on_one_line() -> None:
+    head = _head_of("две\nстроки")
+    assert "title: две строки" in head
+    assert len(head.splitlines()) == 7
+
+
+def test_title_in_frontmatter_matches_the_heading_character_for_character() -> None:
+    """Плагин ищет заметку по свойству, поэтому расхождение с заголовком — дефект."""
+    for title in ("Сосиски на завтра", "12:30", "две\nстроки", "  пробелы  "):
+        text = render_note(
+            NoteContent(
+                title=title,
+                body="тело",
+                created=DT,
+                tg_chat_id=1,
+                tg_message_id=1,
+                lang="ru",
+            )
+        )
+        head, _, rest = text.partition("\n---\n")
+        prop = next(ln for ln in head.splitlines() if ln.startswith("title: "))
+        heading = next(ln for ln in rest.splitlines() if ln.startswith("# "))
+        value = prop[len("title: ") :]
+        if value.startswith('"'):
+            import json
+
+            value = json.loads(value)
+        assert value == heading[len("# ") :], (value, heading)

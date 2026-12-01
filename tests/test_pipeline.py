@@ -1296,3 +1296,159 @@ def test_validation_drops_duplicates(env: Env) -> None:
     # "Docker" и "докер" — одна и та же заметка: алиас не должен давать второе ребро.
     assert result.links == ("Docker",)
     assert result.new_concepts == ("Redis",)
+
+
+def test_validation_links_an_nfd_name_instead_of_making_a_duplicate(env: Env) -> None:
+    """NFD-форма существующего имени — это связь, а не новый концепт.
+
+    Без нормализации получился бы второй файл про то же самое, а на macOS ещё и
+    коллизия имени.
+    """
+    import unicodedata
+
+    _cfg, _store, index, _git = env
+    (_cfg.vault_path / "Inbox" / "Йога.md").write_text("# Йога\n", encoding="utf-8")
+    index.rebuild()
+
+    nfd = unicodedata.normalize("NFD", "Йога")
+    raw = json.dumps({"title": "т", "links": [], "new_concepts": [nfd]}, ensure_ascii=False)
+    result = validate_enrichment(raw, index, budget=5)
+    assert result.links == ("Йога",)
+    assert result.new_concepts == ()
+
+
+def test_validation_deduplicates_concepts_by_index_key(env: Env) -> None:
+    """Три написания одного имени не должны дать три файла."""
+    _cfg, _store, index, _git = env
+    index.rebuild()
+    raw = json.dumps(
+        {"title": "т", "links": [], "new_concepts": ["Redis", "redis", "REDIS"]},
+        ensure_ascii=False,
+    )
+    assert validate_enrichment(raw, index, budget=5).new_concepts == ("Redis",)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "Redis\x00",
+        "Redis\tтаб",
+        "Redis\x7f",
+        "Redis‮справа",
+        "con.",
+        "--",
+        "++",
+        "!!",
+        "__",
+    ],
+)
+def test_validation_refuses_unusable_concept_names(env: Env, name: str) -> None:
+    """Каждое имя проверяется по одному: общий список не отличает причину отказа."""
+    _cfg, _store, index, _git = env
+    index.rebuild()
+    raw = json.dumps({"title": "т", "links": [], "new_concepts": [name]}, ensure_ascii=False)
+    assert validate_enrichment(raw, index, budget=5).new_concepts == ()
+
+
+@pytest.mark.parametrize("name", ["ab", "x" * 60, "Node.js", "C++", "100% надёжности"])
+def test_validation_keeps_names_at_the_edges_of_the_rule(env: Env, name: str) -> None:
+    """Границы длины и законные символы: запрет не должен быть шире нужного."""
+    _cfg, _store, index, _git = env
+    index.rebuild()
+    raw = json.dumps({"title": "т", "links": [], "new_concepts": [name]}, ensure_ascii=False)
+    assert validate_enrichment(raw, index, budget=5).new_concepts == (name,)
+
+
+@pytest.mark.parametrize("name", ["a", "x" * 61])
+def test_validation_refuses_names_just_outside_the_rule(env: Env, name: str) -> None:
+    _cfg, _store, index, _git = env
+    index.rebuild()
+    raw = json.dumps({"title": "т", "links": [], "new_concepts": [name]}, ensure_ascii=False)
+    assert validate_enrichment(raw, index, budget=5).new_concepts == ()
+
+
+@pytest.mark.parametrize("length", [3, 80])
+def test_validation_keeps_titles_at_the_edges(env: Env, length: int) -> None:
+    _cfg, _store, index, _git = env
+    index.rebuild()
+    title = "т" * length
+    raw = json.dumps({"title": title, "links": [], "new_concepts": []}, ensure_ascii=False)
+    assert validate_enrichment(raw, index, budget=5).title == title
+
+
+def test_validation_strips_wikilink_brackets_from_the_title(env: Env) -> None:
+    """Заголовок уходит в H1, и [[Docker]] там стал бы ссылкой, которую не просили."""
+    _cfg, _store, index, _git = env
+    index.rebuild()
+    raw = json.dumps(
+        {"title": "про [[Docker]] и сети", "links": [], "new_concepts": []},
+        ensure_ascii=False,
+    )
+    assert validate_enrichment(raw, index, budget=5).title == "про Docker и сети"
+
+
+@pytest.mark.parametrize("budget", [0, -1])
+def test_validation_gives_nothing_on_a_non_positive_budget(env: Env, budget: int) -> None:
+    """При -1 срез links[:-1] пропустил бы все связи, кроме последней."""
+    _cfg, _store, index, _git = env
+    for name in ("Redis", "Nginx"):
+        (_cfg.vault_path / "Inbox" / f"{name}.md").write_text(f"# {name}\n", encoding="utf-8")
+    index.rebuild()
+    raw = json.dumps(
+        {"title": "т", "links": ["Docker", "Redis", "Nginx"], "new_concepts": ["Kafka"]},
+        ensure_ascii=False,
+    )
+    result = validate_enrichment(raw, index, budget=budget)
+    assert result.links == ()
+    assert result.new_concepts == ()
+
+
+def test_validation_does_not_link_the_same_note_twice(env: Env) -> None:
+    """«Docker» в links и «докер» в new_concepts — одна заметка, одно ребро."""
+    _cfg, _store, index, _git = env
+    index.rebuild()
+    raw = json.dumps(
+        {"title": "т", "links": ["Docker"], "new_concepts": ["докер"]},
+        ensure_ascii=False,
+    )
+    assert validate_enrichment(raw, index, budget=5).links == ("Docker",)
+
+
+def test_validation_caps_the_input_before_checking_it(env: Env) -> None:
+    """Элементы за пределом ста не проверяются: ответ режется до проверок.
+
+    Заметка Docker стоит сто первой, после ста выдуманных имён. Без среза она дошла бы
+    до результата; со срезом её не видно вовсе.
+    """
+    _cfg, _store, index, _git = env
+    index.rebuild()
+    invented = [f"Выдуманная{i}" for i in range(100)]
+    raw = json.dumps(
+        {"title": "т", "links": [*invented, "Docker"], "new_concepts": []},
+        ensure_ascii=False,
+    )
+    assert validate_enrichment(raw, index, budget=5).links == ()
+
+
+def test_validation_strips_outer_spaces_from_concept_names(env: Env) -> None:
+    """ " Redis " дало бы файл " Redis .md" и второй концепт рядом с "Redis"."""
+    _cfg, _store, index, _git = env
+    index.rebuild()
+    raw = json.dumps(
+        {"title": "т", "links": [], "new_concepts": [" Redis ", "Redis"]},
+        ensure_ascii=False,
+    )
+    assert validate_enrichment(raw, index, budget=5).new_concepts == ("Redis",)
+
+
+@pytest.mark.parametrize("answer", ["[" * 100000, '{"title": "т", "links": "строка"}'])
+def test_validation_survives_an_unusable_answer(env: Env, answer: str) -> None:
+    """Непригодный ответ даёт пустой результат, а не исключение.
+
+    json.loads на вложенном мусоре поднимает RecursionError, который не подкласс
+    ValueError: прежний except его не ловил, и функция падала, то есть модель мешала
+    заметке появиться.
+    """
+    _cfg, _store, index, _git = env
+    index.rebuild()
+    assert validate_enrichment(answer, index, budget=5) == Enrichment(None, (), ())

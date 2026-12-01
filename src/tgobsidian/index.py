@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import re
+import unicodedata
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
@@ -46,7 +47,11 @@ _NGRAM_HARD_CAP = 16
 
 
 def normalize(text: str) -> str:
-    return text.replace("ё", "е").replace("Ё", "Е").lower()
+    # NFC обязателен и стоит первым: в NFD «й» — это «и» плюс комбинирующий знак,
+    # токенайзер [а-яё] знак теряет и рвёт слово на два. Без этого текст из
+    # источника, отдающего NFD, не совпадает с заметкой в NFC ни разу, и ни одна
+    # ссылка не находится. Касается не только концептов, но и всего сопоставления.
+    return unicodedata.normalize("NFC", text).replace("ё", "е").replace("Ё", "Е").lower()
 
 
 def stem_tokens(text: str) -> list[str]:
@@ -166,6 +171,15 @@ class VaultIndex:
         self._entries = entries
         self._by_key = by_key
         self._max_ngram = min(max((len(k.split()) for k in by_key), default=1), _NGRAM_HARD_CAP)
+
+    @staticmethod
+    def key_for(name: str) -> str:
+        """Ключ сопоставления имени: то же понятие тождества, что у индекса.
+
+        Нужен снаружи, чтобы дедупликация предложений модели шла по тому же
+        правилу, по которому ищутся упоминания, а не по точному совпадению строк.
+        """
+        return _key(name)
 
     def entries(self) -> list[IndexEntry]:
         return list(self._entries)

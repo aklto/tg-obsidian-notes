@@ -179,3 +179,17 @@ def test_rebuild_skips_nested_ignored_dirs_but_not_note_named_like_one(tmp_path:
     idx = VaultIndex(tmp_path)
     idx.rebuild()
     assert {e.title for e in idx.entries()} == {"assets"}
+
+
+def test_nfd_text_matches_an_nfc_note(tmp_path: Path) -> None:
+    """Источник может отдавать NFD, а заметка лежит в NFC."""
+    import unicodedata
+
+    (tmp_path / "Inbox").mkdir()
+    (tmp_path / "Inbox" / "Йога.md").write_text("# Йога\n", encoding="utf-8")
+    index = VaultIndex(tmp_path)
+    index.rebuild()
+
+    nfd = unicodedata.normalize("NFD", "про йогу по утрам")
+    assert nfd != "про йогу по утрам"
+    assert index.find_mentions(nfd, limit=5) == ["Йога"]

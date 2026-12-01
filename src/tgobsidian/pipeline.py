@@ -52,6 +52,7 @@ import logging
 import re
 import shutil
 import tempfile
+import unicodedata
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -115,20 +116,14 @@ ASR_MAX_ATTEMPTS = 5
 MIN_FREE_BYTES = 200 * 1024 * 1024
 
 
-# Имя концепта становится и текстом вики-ссылки, и именем файла, поэтому запрещены
-# символы, которые сломали бы одно из двух: скобки ссылки и разделители путей.
-# Ведущая точка запрещена отдельно: имя ".." дало бы файл "...md", а ".что-то" —
-# скрытый файл, которого не видно ни в Obsidian, ни в выводе ls.
-# Минимум два символа — осознанный выбор, а не описка: односимвольные имена вроде "C"
-# или "R" формально законны как концепты, но от них больше шума, чем пользы, а
-# восстановить их легко, подняв границу до одного символа. Тесты на это опираются.
-# Набор запрещённых символов взят из документации Obsidian, которая перечисляет
-# "# | ^ : %% [[ ]]" как символы, при которых строка может не работать как ссылка.
-# Это не вкусовщина и не переносимость: имя с "|" дало бы [[Тема|Алиас]], то есть
-# ссылку на ДРУГУЮ заметку с подменённым текстом, а неверную связь в графе не видно.
-# К списку добавлены "/" и "\\", потому что имя становится ещё и именем файла.
-_CONCEPT_NAME = re.compile(r"^(?!\.)[^\[\]/\\#|^:\r\n]{2,60}$")
-# %% — синтаксис комментария в Obsidian, одним символом в класс его не записать.
+# Символы из документации Obsidian, при которых строка может не работать как ссылка
+# ("# | ^ : %% [[ ]]"), плюс разделители путей — имя становится ещё и именем файла, —
+# плюс управляющие, разделители строк и символы смены направления письма: последние
+# позволяют показать одно имя, а записать другое.
+_CONCEPT_FORBIDDEN = re.compile(r"[\[\]/\\#|^:\x00-\x1f\x7f  ‪-‮﻿]")
+# Хотя бы одна буква или цифра: имена вроде "--" или "++" не совпадут ни с чем
+# никогда, потому что их ключ в индексе пуст, а файл "--.md" бессмыслен.
+_CONCEPT_HAS_WORD = re.compile(r"[^\W_]")
 _OBSIDIAN_COMMENT = "%%"
 _TITLE_MIN = 3
 _TITLE_MAX = 80
@@ -651,43 +646,72 @@ class Pipeline:
         return updated
 
 
+def _concept_name_or_none(raw: str) -> str | None:
+    """Имя, пригодное и как текст вики-ссылки, и как имя файла, иначе None."""
+    name = unicodedata.normalize("NFC", raw).strip()
+    if not 2 <= len(name) <= 60:
+        return None
+    if _CONCEPT_FORBIDDEN.search(name) or _OBSIDIAN_COMMENT in name:
+        return None
+    if not _CONCEPT_HAS_WORD.search(name):
+        return None
+    # Ведущая точка — скрытый файл или "..md"; завершающая точка ломает имя на части
+    # файловых систем и выглядит опечаткой.
+    if name.startswith(".") or name.endswith("."):
+        return None
+    return name
+
+
+# Больше этого числа предложений модель не делает, а квадратичные проверки на
+# списке из десятков тысяч элементов занимают секунды на Pi. Режем до проверок.
+_MAX_SUGGESTIONS = 100
+
+
 def validate_enrichment(raw: str | None, index: VaultIndex, budget: int) -> Enrichment:
     """Проверяет ответ модели по реальному индексу.
 
-    Модель только предлагает; форму графа задают правила. ``links`` обязаны
-    существовать — выдуманное отбрасывается, иначе в заметках оказались бы ссылки в
-    никуда. ``new_concepts`` существовать не обязаны, в этом их смысл, но имя
-    проверяется: оно станет и текстом ссылки, и именем файла.
+    Любой непригодный ответ даёт пустой результат, а не ошибку: заметка создаётся
+    всегда, а отсутствие обогащения ничего не ломает. Этим функция отличается от
+    enrich.py, где несовпадение формы — сбой: там надо отличить сломанную модель от
+    пустого результата, здесь уже нечего отличать.
     """
     if not raw:
         return Enrichment(None, (), ())
     try:
         data = json.loads(raw)
-    except (TypeError, ValueError):
+    except Exception:
         return Enrichment(None, (), ())
     if not isinstance(data, dict):
         return Enrichment(None, (), ())
 
+    seen: set[str] = set()
     links: list[str] = []
+
+    def add_link(name: str) -> None:
+        key = index.key_for(name)
+        if key and key not in seen:
+            seen.add(key)
+            links.append(name)
+
     known, _unknown = index.validate_links(_texts(data.get("links")))
     for name in known:
-        if name not in links:
-            links.append(name)
+        add_link(name)
 
     # Имя, совпавшее с существующей заметкой или её алиасом, — это связь, а не новый
     # концепт: иначе бот создал бы второй файл про то же самое.
-    concepts: list[str] = []
     existing, fresh = index.validate_links(_texts(data.get("new_concepts")))
     for name in existing:
-        if name not in links:
-            links.append(name)
-    for name in fresh:
-        if (
-            _CONCEPT_NAME.fullmatch(name)
-            and _OBSIDIAN_COMMENT not in name
-            and name not in concepts
-        ):
-            concepts.append(name)
+        add_link(name)
+
+    concepts: list[str] = []
+    for raw_name in fresh:
+        concept = _concept_name_or_none(raw_name)
+        if concept is None:
+            continue
+        key = index.key_for(concept)
+        if key and key not in seen:
+            seen.add(key)
+            concepts.append(concept)
 
     # Бюджет общий на связи и концепты: без него через двести заметок всё связано со
     # всем и граф превращается в кашу. Существующие заметки идут первыми — связь с
@@ -706,13 +730,16 @@ def validate_enrichment(raw: str | None, index: VaultIndex, budget: int) -> Enri
 def _texts(value: object) -> list[str]:
     if not isinstance(value, list):
         return []
-    return [item for item in value if isinstance(item, str)]
+    return [item for item in value if isinstance(item, str)][:_MAX_SUGGESTIONS]
 
 
 def _title_or_none(value: object) -> str | None:
     if not isinstance(value, str):
         return None
-    collapsed = " ".join(value.split())
+    # Скобки вики-ссылки убираются: заголовок уходит в H1 заметки, и [[Docker]] там
+    # стал бы настоящей ссылкой на другую заметку, которой владелец не просил.
+    cleaned = unicodedata.normalize("NFC", value).replace("[[", "").replace("]]", "")
+    collapsed = " ".join(cleaned.split())
     if not _TITLE_MIN <= len(collapsed) <= _TITLE_MAX:
         return None
     return collapsed

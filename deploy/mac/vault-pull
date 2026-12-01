@@ -19,6 +19,14 @@ log() { printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*"; }
 
 cd "$VAULT" 2>/dev/null || { log "нет каталога $VAULT"; exit 1; }
 
+# Защита приватности macOS закрывает launchd-процессам ~/Documents, ~/Desktop и
+# ~/Downloads: каталог при этом виден, а git получает «Operation not permitted».
+# Проверяем явно, иначе отказ выглядел бы как обычная ошибка git.
+if ! git rev-parse --git-dir >/dev/null 2>&1; then
+  log "git не читает $VAULT — вероятно, каталог под защитой приватности macOS; держи vault вне ~/Documents"
+  exit 1
+fi
+
 # Один экземпляр за раз: интервал агента короче, чем сетевой таймаут git. Замок на
 # mkdir, а не flock: flock есть в util-linux, но не в macOS, и попытка им
 # воспользоваться привела бы к молчаливому выходу на каждом проходе. Каталог,
@@ -36,9 +44,28 @@ if ! mkdir "$LOCK" 2>/dev/null; then
 fi
 trap 'rmdir "$LOCK" 2>/dev/null' EXIT
 
-GIT_TERMINAL_PROMPT=0 \
-GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ConnectTimeout=15" \
-  git fetch --quiet origin "$BRANCH" 2>/dev/null || exit 0
+# Сбой fetch нельзя глотать молча: именно так отказ прячется неделями. Но и писать
+# строку каждую минуту при лежащей сети незачем, поэтому первая неудача попадает в лог
+# сразу, а дальше — не чаще раза в полчаса, пока причина не исчезнет.
+ERRSTAMP="${TMPDIR:-/tmp}/vault-pull.lasterr"
+note_failure() {
+  now=$(date +%s)
+  last=0
+  [ -f "$ERRSTAMP" ] && last=$(cat "$ERRSTAMP" 2>/dev/null || echo 0)
+  case "$last" in ''|*[!0-9]*) last=0 ;; esac
+  if [ $((now - last)) -ge 1800 ]; then
+    log "$1"
+    printf '%s\n' "$now" > "$ERRSTAMP"
+  fi
+}
+
+if ! out=$(GIT_TERMINAL_PROMPT=0 \
+           GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ConnectTimeout=15" \
+           git fetch --quiet origin "$BRANCH" 2>&1); then
+  note_failure "fetch не прошёл: ${out//$'\n'/ }"
+  exit 0
+fi
+rm -f "$ERRSTAMP"
 
 LOCAL=$(git rev-parse HEAD)
 REMOTE=$(git rev-parse "origin/$BRANCH")

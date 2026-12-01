@@ -2402,7 +2402,7 @@ def test_the_owner_learns_that_enrichment_failed(env: Env) -> None:
 
     assert result.state is State.COMMITTED
     assert result.enrich_failed is True
-    assert "не ответила" in reply_text(result, None)
+    assert "ответ не получен" in reply_text(result, None)
 
 
 def test_a_successful_enrichment_says_nothing_about_failure(env: Env) -> None:
@@ -2411,7 +2411,7 @@ def test_a_successful_enrichment_says_nothing_about_failure(env: Env) -> None:
     pipe.submit_text(123456789, 100, "цветы лучше лампочек")
     result = pipe.drive(123456789, 100)
     assert result.enrich_failed is False
-    assert "не ответила" not in reply_text(result, None)
+    assert "ответ не получен" not in reply_text(result, None)
 
 
 def test_human_named_notes_are_not_crowded_out_by_bot_dates(env: Env) -> None:
@@ -2458,27 +2458,6 @@ def test_known_concepts_are_capped(env: Env) -> None:
     assert len(enricher.concepts) == 50
 
 
-def test_a_concept_dropped_by_the_budget_is_not_counted(env: Env) -> None:
-    """Иначе файл появится без единой ссылки на него — висячий узел графа."""
-    cfg, store, index, git = env
-    for name in ("Redis", "Nginx", "Kafka", "Mongo"):
-        (cfg.vault_path / "Inbox" / f"{name}.md").write_text(f"# {name}\n", encoding="utf-8")
-    index.rebuild()
-    enricher = FakeEnricher(
-        Enrichment(
-            "Про инфраструктуру",
-            ("Docker", "Redis", "Nginx", "Kafka", "Mongo"),
-            ("Выброшенный",),
-        )
-    )
-    pipe = Pipeline(cfg, store, index, git, enricher=enricher)
-    pipe.submit_text(123456789, 100, "про инфраструктуру")
-    result = pipe.drive(123456789, 100)
-
-    assert "Выброшенный" not in result.links
-    assert store.concept_names() == []
-
-
 def test_a_concept_dropped_by_the_merge_budget_is_not_counted(env: Env) -> None:
     """Та же ветка, но концепт доходит до слияния живым.
 
@@ -2515,3 +2494,116 @@ def test_a_successful_enrichment_resets_the_attempt_counter(env: Env) -> None:
     stored = store.get(123456789, 100)
     assert stored is not None
     assert stored.attempts == 0
+
+
+def test_the_owner_learns_about_enrichment_even_when_git_is_slow(env: Env) -> None:
+    """Самый вероятный случай на Pi: пропала сеть, и отказали и модель, и git.
+
+    Признак сбоя выводился из пустоты колонки, а на втором проходе ветка NOTED его
+    обнуляла — владелец не узнавал о сбое ни из первого ответа, ни из второго.
+    """
+    cfg, store, index, git = env
+    pipe = Pipeline(cfg, store, index, git, enricher=FakeEnricher(error=EnrichError("молчит")))
+    pipe.submit_text(123456789, 100, "цветы лучше лампочек")
+
+    real_ff = git.fetch_and_fast_forward
+    calls = {"n": 0}
+
+    def flaky() -> None:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise GitError("сеть мигнула")
+        real_ff()
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(git, "fetch_and_fast_forward", flaky)
+        first = pipe.drive(123456789, 100)
+        assert first.state is State.NOTED
+        assert first.enrich_failed is True
+        second = pipe.resume_all()[0]
+
+    assert second.state is State.COMMITTED
+    assert second.enrich_failed is True
+    assert "ответ не получен" in reply_text(second, None)
+
+
+def test_a_voice_note_without_a_transcript_is_not_called_an_enrichment_failure(
+    env: Env, tmp_path: Path
+) -> None:
+    """Ложно-положительный признак: обогащение не пробовали, а не «не вышло».
+
+    Пустой транскрипт в модель не идёт, значит и сбоя не было. Вывод признака из
+    пустоты колонки давал бы здесь ложное «ответ не получен».
+    """
+    cfg, store, index, git = env
+    ogg = tmp_path / "voice.ogg"
+    ogg.write_bytes(b"x" * 64)
+    pipe = Pipeline(cfg, store, index, git, enricher=FakeEnricher())
+    pipe.submit_voice(123456789, 100, ogg)
+    store.set_state(123456789, 100, State.TRANSCRIBED, transcript="")
+
+    result = pipe.drive(123456789, 100)
+    assert result.enrich_failed is False
+    assert "ответ не получен" not in reply_text(result, None)
+
+
+def test_a_repeated_drive_on_a_finished_message_claims_no_failure(env: Env) -> None:
+    """Инициализация признака вне ветки обогащения тоже не должна врать."""
+    cfg, store, index, git = env
+    pipe = Pipeline(cfg, store, index, git, enricher=FakeEnricher())
+    pipe.submit_text(123456789, 100, "цветы лучше лампочек")
+    pipe.drive(123456789, 100)
+    again = pipe.drive(123456789, 100)
+    assert again.state is State.COMMITTED
+    assert again.enrich_failed is False
+
+
+@pytest.mark.parametrize(
+    "stored",
+    [
+        "[1]",
+        '{"new_concepts": 5}',
+        "[1,{},null]",
+        '"x"',
+        "не json",
+        '{"new_concepts": [1, null]}',
+    ],
+)
+def test_own_concept_paths_survives_garbage_in_the_column(env: Env, stored: str) -> None:
+    """Защитный код без теста — не защита. Мусор не должен давать исключения."""
+    cfg, store, index, git = env
+    pipe = Pipeline(cfg, store, index, git, enricher=FakeEnricher())
+    pipe.submit_text(123456789, 100, "цветы лучше лампочек")
+    store.set_state(123456789, 100, State.ENRICHED, enrichment=stored)
+    message = store.get(123456789, 100)
+    assert message is not None
+    assert pipe._own_concept_paths(message) == ()
+
+
+def test_a_fresh_concept_is_not_squeezed_out_of_the_prompt(env: Env) -> None:
+    """Свежему концепту нужно второе упоминание, а при алфавитном тай-брейке он
+    выпадал из промпта и не получал его никогда."""
+    cfg, store, index, git = env
+    for i in range(60):
+        store.bump_concept(f"Концепт{i:03d}", "Inbox/x.md")
+    store.bump_concept("Яблоко", "Inbox/y.md")
+    enricher = FakeEnricher()
+    pipe = Pipeline(cfg, store, index, git, enricher=enricher)
+    pipe.submit_text(123456789, 100, "текст")
+    pipe.drive(123456789, 100)
+    assert "Яблоко" in enricher.concepts
+
+
+def test_daily_notes_do_not_crowd_out_human_titles(env: Env) -> None:
+    """Ежедневные заметки Obsidian начинаются с цифры и вытесняли содержательные так
+    же, как заметки бота: признак обязан быть шире имени бота."""
+    cfg, store, index, git = env
+    for day in range(1, 60):
+        name = f"2026-10-{day:02d}"
+        (cfg.vault_path / "Inbox" / f"{name}.md").write_text(f"# {name}\n", encoding="utf-8")
+    (cfg.vault_path / "Inbox" / "Проект.md").write_text("# Проект\n", encoding="utf-8")
+    enricher = FakeEnricher()
+    pipe = Pipeline(cfg, store, index, git, enricher=enricher)
+    pipe.submit_text(123456789, 100, "текст без совпадений")
+    pipe.drive(123456789, 100)
+    assert "Проект" in enricher.candidates

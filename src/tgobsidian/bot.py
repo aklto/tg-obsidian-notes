@@ -140,7 +140,7 @@ def _compose(result: Result, uri: str | None, secrets: Iterable[str]) -> str:
             )
         if result.enrich_failed:
             lines.append(
-                "Заголовок и связи — без модели: она не ответила. Это не влияет на "
+                "Заголовок и связи — без модели: её ответ не получен. Это не влияет на "
                 "сохранность заметки."
             )
         if result.links:

@@ -167,7 +167,21 @@ _CANDIDATE_LIMIT = 50
 # Имя заметки бота начинается с даты, и при сортировке по заголовку даты идут раньше
 # любой буквы. Без этого признака содержательные заметки владельца вытесняются из
 # шортлиста за пару дней работы.
-_BOT_NAME = re.compile(r"^\d{4}-\d{2}-\d{2} \d{4} ")
+# Заметки бота названы датой, и в шортлисте модели даты не должны вытеснять
+# содержательные заголовки. Признак шире имени бота: ежедневные заметки Obsidian
+# («2026-10-01») и всё, что начинается не с буквы, сортируется раньше букв и даёт
+# тот же эффект, поэтому в хвост уходит любой такой заголовок.
+# Метка сбоя обогащения живёт в самой колонке enrichment, а не выводится из её
+# пустоты: пустота не отличает «пробовали и не вышло» от «не пробовали вовсе».
+_ENRICH_FAILED_MARK = '{"failed": true}'
+
+
+def _low_priority_title(title: str) -> bool:
+    """Заголовок, который не должен занимать место содержательных в шортлисте."""
+    head = title.lstrip()
+    return not head[:1].isalpha()
+
+
 # Концептов со временем становится много, а в промпт они уезжают целиком. Срез нужен
 # такой же, как у кандидатов.
 _CONCEPT_LIMIT = 50
@@ -388,11 +402,7 @@ class Pipeline:
                 # Признак запоминается сразу: после _write состояние уже NOTED, а
                 # last_error обнулён, и отличить «модель не ответила» от «модель не
                 # нашла связей» будет нечем.
-                enrich_failed = (
-                    self._enricher is not None
-                    and msg.state is State.ENRICHED
-                    and msg.enrichment is None
-                )
+                enrich_failed = msg.enrichment == _ENRICH_FAILED_MARK
                 msg, links, concept_paths = self._write(msg)
             except _DiskFullError as exc:
                 return self._fail(msg, str(exc), disk_full=True)
@@ -406,6 +416,9 @@ class Pipeline:
             # коммита: один сбой fetch, и без этой строки файл останется вне git
             # навсегда, потому что следующее упоминание увидит target.exists().
             concept_paths = self._own_concept_paths(msg)
+            # Признак читается из колонки и здесь: иначе при отказе и модели, и
+            # git владелец не узнаёт о сбое ни из первого ответа, ни из второго.
+            enrich_failed = msg.enrichment == _ENRICH_FAILED_MARK
 
         git_failed = False
         if msg.state is State.NOTED:
@@ -454,8 +467,8 @@ class Pipeline:
             add(name)
 
         entries = sorted(self._index.entries(), key=lambda e: e.title)
-        human = [e for e in entries if not _BOT_NAME.match(e.title)]
-        bot = [e for e in entries if _BOT_NAME.match(e.title)]
+        human = [e for e in entries if not _low_priority_title(e.title)]
+        bot = [e for e in entries if _low_priority_title(e.title)]
         for entry in (*human, *bot):
             add(entry.title)
             for alias in entry.aliases:
@@ -528,6 +541,12 @@ class Pipeline:
                 msg.message_id,
                 State.ENRICHED,
                 last_error=f"обогащение не удалось: {type(exc).__name__}",
+                # Метка, а не пустота: last_error обнуляется переходом в NOTED, и
+                # без метки признак терялся на втором проходе. При одновременном
+                # отказе сети — самый вероятный случай на Pi, когда пропадает и
+                # OpenAI, и git — владелец не узнавал о сбое ни из первого ответа,
+                # ни из второго.
+                enrichment=_ENRICH_FAILED_MARK,
             )
             return self._reload(msg)
         try:

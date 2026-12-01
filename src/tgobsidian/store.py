@@ -189,7 +189,10 @@ class Store:
         срезе туда должны попадать концепты, которые действительно в ходу, а не те,
         чьё имя начинается с буквы «А».
         """
-        sql = "SELECT name FROM concepts ORDER BY mentions DESC, name"
+        # created_at перед name: свежему концепту нужно второе упоминание, чтобы
+        # стать файлом, а при алфавитном тай-брейке он выпадал из промпта и не
+        # получал его никогда, если имя позднее по алфавиту.
+        sql = "SELECT name FROM concepts ORDER BY mentions DESC, created_at DESC, name"
         params: tuple[int, ...] = ()
         if limit is not None:
             sql += " LIMIT ?"

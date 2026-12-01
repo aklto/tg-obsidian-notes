@@ -32,12 +32,13 @@ class Config:
     git_author_email: str = "bot@localhost"
     max_links_per_note: int = 5
     asr_model: str = "gpt-transcribe"
-    # Самая дешёвая из живых моделей своего класса на 01.12.2026: $0.10/$0.50 за 1M
-    # токенов. Пятое поколение дороже, а единственная дешёвая из него отключается
-    # 11.12.2026 (спека фазы 3, раздел 3). Меняется одной переменной окружения.
+    # Выбор модели и его обоснование — в спеке фазы 3, раздел 3. Цены и даты
+    # отключения здесь не дублируются: в коде они устареют молча.
     llm_model: str = "gpt-6-luna"
-    # Жёсткий потолок: заметка не должна ждать модель. Не ответила — пишем без
-    # обогащения и больше не пробуем.
+    # Таймаут одной фазы HTTP, а не общее время вызова: httpx применяет его к
+    # connect, read, write и pool по отдельности, поэтому в худшем случае ожидание
+    # складывается. Реального потолка на весь вызов здесь нет — если он понадобится,
+    # его придётся ставить вызывающей стороне.
     llm_timeout_s: float = 15.0
 
     @property
@@ -76,7 +77,9 @@ def load_config(env: Mapping[str, str]) -> Config:
     api_key = (env.get("OPENAI_API_KEY") or "").strip() or None
     raw_audio = (env.get("AUDIO_DIR") or "").strip()
     vault_name = (env.get("VAULT_NAME") or "").strip() or None
-    llm_model = (env.get("LLM_MODEL") or "").strip() or "gpt-6-luna"
+    # Значение по умолчанию берётся из поля Config, а не повторяется литералом:
+    # иначе два места разойдутся при первой же правке.
+    llm_model = (env.get("LLM_MODEL") or "").strip() or Config.llm_model
     raw_timeout = (env.get("LLM_TIMEOUT_S") or "").strip()
     try:
         llm_timeout = float(raw_timeout) if raw_timeout else 15.0

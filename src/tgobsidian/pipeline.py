@@ -357,6 +357,7 @@ class Pipeline:
                 )
 
         links: tuple[str, ...] = ()
+        concept_paths: tuple[str, ...] = ()
         if msg.state in (State.RECEIVED, State.TRANSCRIBED, State.ENRICHED):
             if not msg.transcript and not msg.audio_path:
                 return self._fail(msg, "нет транскрипта")
@@ -364,17 +365,19 @@ class Pipeline:
                 # Внутри try: сбой чтения vault при сборке кандидатов — это OSError,
                 # и он должен откладывать сообщение, а не ронять проход.
                 msg = self._enrich(msg)
-                msg, links = self._write(msg)
+                msg, links, concept_paths = self._write(msg)
             except _DiskFullError as exc:
                 return self._fail(msg, str(exc), disk_full=True)
             except OSError as exc:
                 return self._retry_later(msg, f"не удалось записать заметку: {exc}")
         elif msg.state is State.NOTED:
             links = self._links_in(msg.note_path)
+            # Заметки-концепты этого сообщения уже созданы на прошлом проходе, если он
+            # доходил до записи; повторять нечего.
 
         git_failed = False
         if msg.state is State.NOTED:
-            msg, git_failed = self._commit_and_push(msg)
+            msg, git_failed = self._commit_and_push(msg, concept_paths)
 
         return Result(
             note_rel=msg.note_path,
@@ -677,7 +680,7 @@ class Pipeline:
                 return candidate
         return None
 
-    def _write(self, msg: Message) -> tuple[Message, tuple[str, ...]]:
+    def _write(self, msg: Message) -> tuple[Message, tuple[str, ...], tuple[str, ...]]:
         transcript = msg.transcript or ""
         # Время берётся из строки приёма, а не из часов: у повтора то же имя файла.
         # Строка уже локализована в Store, второго преобразования зоны здесь нет:
@@ -695,6 +698,9 @@ class Pipeline:
             rel = str(existing.relative_to(self._cfg.vault_path))
             digest = hashlib.sha256(existing.read_bytes()).hexdigest()
             links = self._links_in(rel)
+            # Концепты не пересчитываются: эта заметка уже была записана, и повторный
+            # bump_concept создал бы файл раньше настоящего второго упоминания.
+            concept_paths: tuple[str, ...] = ()
         else:
             # Проверка места — после поиска своей заметки, а не до: в окне между
             # записью файла и переходом в NOTED заметка уже лежит на диске, и
@@ -743,6 +749,7 @@ class Pipeline:
                 self._cfg.vault_path, self._cfg.inbox_dir, filename, render_note(content)
             )
             rel = str(path.relative_to(self._cfg.vault_path))
+            concept_paths = self._materialize_concepts(msg, enriched.new_concepts, rel)
 
         # attempts обнуляется на каждом удачном шаге: счётчик означает «неудач подряд
         # на текущем шаге», иначе порог уведомления срабатывал бы от суммы по разным шагам.
@@ -755,21 +762,71 @@ class Pipeline:
             last_error=None,
             attempts=0,
         )
-        return self._reload(msg), links
+        return self._reload(msg), links, concept_paths
 
-    def _commit_and_push(self, msg: Message) -> tuple[Message, bool]:
+    _CONCEPT_THRESHOLD = 2
+
+    def _materialize_concepts(
+        self, msg: Message, concepts: tuple[str, ...], note_rel: str
+    ) -> tuple[str, ...]:
+        """Создаёт заметки-концепты, достигшие порога. Возвращает их пути.
+
+        Порог два, а не один: концепт, встретившийся однажды, скорее случайность, и
+        vault не должен зарастать пустыми файлами. До порога ссылка остаётся
+        нерезолвнутой, что Obsidian переносит спокойно.
+
+        Ни один существующий файл не правится. Ссылки в обеих заметках резолвятся
+        задним числом сами — текст ссылки уже совпадает с именем нового файла.
+        """
+        created: list[str] = []
+        for name in concepts:
+            mentions = self._store.bump_concept(name, note_rel)
+            if mentions < self._CONCEPT_THRESHOLD:
+                continue
+            target = self._cfg.vault_path / self._cfg.concepts_dir / f"{name}.md"
+            if target.exists():
+                continue
+            try:
+                path, _digest = write_note(
+                    self._cfg.vault_path,
+                    self._cfg.concepts_dir,
+                    f"{name}.md",
+                    f"# {name}\n",
+                )
+            except OSError as exc:
+                # Основная заметка уже на диске и уедет сама; ссылка останется
+                # нерезолвнутой до следующего упоминания.
+                log.warning(
+                    "заметка-концепт %r для сообщения (%s, %s) не создана: %s",
+                    name,
+                    msg.chat_id,
+                    msg.message_id,
+                    exc,
+                )
+                continue
+            rel = str(path.relative_to(self._cfg.vault_path))
+            self._store.set_concept_note(name, rel)
+            created.append(rel)
+        return tuple(created)
+
+    def _commit_and_push(
+        self, msg: Message, extra_paths: tuple[str, ...] = ()
+    ) -> tuple[Message, bool]:
         """Возвращает сообщение и признак «git подвёл», по которому проход прерывается."""
         rel = msg.note_path
         if rel is None or not (self._cfg.vault_path / rel).is_file():
             self._fail(msg, f"заметка не найдена на диске: {rel}")
             return self._reload(msg), False
+        # Заметка и созданные для неё концепты уезжают одним коммитом: иначе ссылка
+        # резолвилась бы на маке раньше, чем там появится её цель.
+        paths = [rel, *(p for p in extra_paths if (self._cfg.vault_path / p).is_file())]
 
         # InvariantViolation и PushFailed — подклассы GitError, поэтому порядок важен:
         # первым идёт остановка, вторым — общий повтор.
         try:
             self._git.fetch_and_fast_forward()
             # Запись не коммитится никогда: в коммит уходит только заметка.
-            self._git.commit_paths([rel], f"Add note: {rel}")
+            self._git.commit_paths(paths, f"Add note: {rel}")
             self._git.push()
         except InvariantViolation as exc:
             self._halted = True

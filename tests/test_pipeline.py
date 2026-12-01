@@ -1977,3 +1977,190 @@ def test_exact_match_limit_is_passed_through(env: Env) -> None:
     pipe.drive(123456789, 100)
 
     assert set(enricher.candidates[:3]) == {"Docker", "Redis", "Nginx"}, enricher.candidates
+
+
+def test_first_concept_mention_creates_no_file_but_leaves_a_link(env: Env) -> None:
+    """До порога ссылка висит нерезолвнутой: Obsidian такие держит спокойно."""
+    cfg, store, index, git = env
+    enricher = FakeEnricher(Enrichment("Про базы", (), ("PostgreSQL",)))
+    pipe = Pipeline(cfg, store, index, git, enricher=enricher)
+    pipe.submit_text(123456789, 100, "ставил базу данных")
+    result = pipe.drive(123456789, 100)
+
+    assert not (cfg.vault_path / cfg.concepts_dir).exists()
+    text = (cfg.vault_path / str(result.note_rel)).read_text(encoding="utf-8")
+    assert "[[PostgreSQL]]" in text
+
+
+def test_second_mention_creates_exactly_one_concept_note(env: Env) -> None:
+    cfg, store, index, git = env
+    enricher = FakeEnricher(Enrichment("Про базы", (), ("PostgreSQL",)))
+    pipe = Pipeline(cfg, store, index, git, enricher=enricher)
+    pipe.submit_text(123456789, 100, "ставил базу данных")
+    pipe.drive(123456789, 100)
+    pipe.submit_text(123456789, 101, "опять возился с базой")
+    second = pipe.drive(123456789, 101)
+
+    assert second.state is State.COMMITTED
+    created = sorted(p.name for p in (cfg.vault_path / cfg.concepts_dir).iterdir())
+    assert created == ["PostgreSQL.md"]
+    concept = (cfg.vault_path / cfg.concepts_dir / "PostgreSQL.md").read_text(encoding="utf-8")
+    assert concept.strip() == "# PostgreSQL"
+
+
+def test_third_mention_does_not_create_a_second_concept_note(env: Env) -> None:
+    cfg, store, index, git = env
+    enricher = FakeEnricher(Enrichment("Про базы", (), ("PostgreSQL",)))
+    pipe = Pipeline(cfg, store, index, git, enricher=enricher)
+    for message_id, text in ((100, "раз"), (101, "два"), (102, "три")):
+        pipe.submit_text(123456789, message_id, f"база данных {text}")
+        pipe.drive(123456789, message_id)
+    created = sorted(p.name for p in (cfg.vault_path / cfg.concepts_dir).iterdir())
+    assert created == ["PostgreSQL.md"]
+
+
+def test_concept_note_rides_in_the_same_commit_as_the_note(env: Env) -> None:
+    cfg, store, index, git = env
+    enricher = FakeEnricher(Enrichment("Про базы", (), ("PostgreSQL",)))
+    pipe = Pipeline(cfg, store, index, git, enricher=enricher)
+    pipe.submit_text(123456789, 100, "ставил базу данных")
+    pipe.drive(123456789, 100)
+    pipe.submit_text(123456789, 101, "опять возился с базой")
+    pipe.drive(123456789, 101)
+
+    names = subprocess.run(
+        ["git", "show", "--name-only", "--format=", "HEAD"],
+        cwd=cfg.vault_path,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.splitlines()
+    files = [line for line in names if line.strip()]
+    assert any("Concepts/PostgreSQL.md" in f for f in files)
+    assert any("Inbox/" in f for f in files)
+
+
+def test_every_commit_only_adds_files(env: Env) -> None:
+    """Инвариант: бот не правит существующие файлы, иначе слияние перестанет быть
+    быстрой перемоткой."""
+    cfg, store, index, git = env
+    enricher = FakeEnricher(Enrichment("Про базы", (), ("PostgreSQL",)))
+    pipe = Pipeline(cfg, store, index, git, enricher=enricher)
+    for message_id in (100, 101, 102):
+        pipe.submit_text(123456789, message_id, f"база данных {message_id}")
+        pipe.drive(123456789, message_id)
+
+    revs = subprocess.run(
+        ["git", "log", "--format=%H", "HEAD"],
+        cwd=cfg.vault_path,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.split()
+    for rev in revs[:-1]:  # последний — seed-коммит фикстуры
+        statuses = subprocess.run(
+            ["git", "show", "--name-status", "--format=", rev],
+            cwd=cfg.vault_path,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.splitlines()
+        for line in statuses:
+            if not line.strip():
+                continue
+            # Имена заметок содержат пробелы, поэтому разбор только по первому табу.
+            status = line.split("\t", 1)[0]
+            assert status == "A", f"коммит {rev[:8]} не только добавляет: {line}"
+
+
+def test_adopted_note_does_not_bump_concepts_again(env: Env) -> None:
+    """Подхват своей заметки после падения не должен считать концепт дважды."""
+    cfg, store, index, git = env
+    enricher = FakeEnricher(Enrichment("Про базы", (), ("PostgreSQL",)))
+    pipe = Pipeline(cfg, store, index, git, enricher=enricher)
+    pipe.submit_text(123456789, 100, "ставил базу данных")
+
+    real_set_state = store.set_state
+
+    def crash_on_noted(*args: object, **kwargs: object) -> None:
+        if State.NOTED in args:
+            raise RuntimeError("убит после записи файла")
+        real_set_state(*args, **kwargs)  # type: ignore[arg-type]
+
+    mp = pytest.MonkeyPatch()
+    mp.setattr(store, "set_state", crash_on_noted)
+    with pytest.raises(RuntimeError):
+        pipe.drive(123456789, 100)
+    mp.undo()
+
+    pipe.drive(123456789, 100)
+    # Подхват не считает концепт второй раз: файла быть ещё не должно. Без этой
+    # проверки тест из брифа проходил и при двойном счёте, потому что второе
+    # сообщение всё равно доводило файл до того же итогового состояния.
+    assert not (cfg.vault_path / cfg.concepts_dir).exists()
+    pipe.submit_text(123456789, 101, "опять возился с базой")
+    pipe.drive(123456789, 101)
+    created = sorted(p.name for p in (cfg.vault_path / cfg.concepts_dir).iterdir())
+    assert created == ["PostgreSQL.md"]
+
+
+def test_concept_note_path_is_recorded_in_store(env: Env) -> None:
+    cfg, store, index, git = env
+    enricher = FakeEnricher(Enrichment("Про базы", (), ("PostgreSQL",)))
+    pipe = Pipeline(cfg, store, index, git, enricher=enricher)
+    for message_id in (100, 101):
+        pipe.submit_text(123456789, message_id, f"база данных {message_id}")
+        pipe.drive(123456789, message_id)
+    row = store._conn.execute(
+        "SELECT note_path FROM concepts WHERE name=?", ("PostgreSQL",)
+    ).fetchone()
+    assert row["note_path"] == "Concepts/PostgreSQL.md"
+
+
+def test_existing_concept_file_is_never_duplicated_under_a_suffix(env: Env) -> None:
+    """write_note при занятом имени добавляет суффикс; без проверки на месте на
+    третьем упоминании появился бы PostgreSQL-2.md. Через drive до этого не
+    дойти (индекс уже знает файл и перекладывает имя в связи), поэтому прямой вызов."""
+    cfg, store, index, git = env
+    pipe = Pipeline(cfg, store, index, git)
+    pipe.submit_text(123456789, 100, "база данных")
+    msg = store.get(123456789, 100)
+    assert msg is not None
+    first = pipe._materialize_concepts(msg, ("PostgreSQL",), "Inbox/a.md")
+    second = pipe._materialize_concepts(msg, ("PostgreSQL",), "Inbox/b.md")
+    third = pipe._materialize_concepts(msg, ("PostgreSQL",), "Inbox/c.md")
+    assert (first, second, third) == ((), ("Concepts/PostgreSQL.md",), ())
+    assert sorted(p.name for p in (cfg.vault_path / cfg.concepts_dir).iterdir()) == [
+        "PostgreSQL.md"
+    ]
+
+
+def test_concept_write_failure_does_not_defer_the_note(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Основная заметка не должна страдать от сбоя записи концепта."""
+    cfg, store, index, git = env
+    enricher = FakeEnricher(Enrichment("Про базы", (), ("PostgreSQL",)))
+    pipe = Pipeline(cfg, store, index, git, enricher=enricher)
+    pipe.submit_text(123456789, 100, "ставил базу данных")
+    pipe.drive(123456789, 100)
+
+    import tgobsidian.pipeline as pipeline_module
+
+    real_write_note = pipeline_module.write_note
+
+    def failing(vault: Path, rel_dir: str, filename: str, text: str) -> tuple[Path, str]:
+        if rel_dir == cfg.concepts_dir:
+            raise OSError("диск не принял концепт")
+        return real_write_note(vault, rel_dir, filename, text)
+
+    monkeypatch.setattr(pipeline_module, "write_note", failing)
+    pipe.submit_text(123456789, 101, "опять возился с базой")
+    second = pipe.drive(123456789, 101)
+    assert second.state is State.COMMITTED
+    assert not (cfg.vault_path / cfg.concepts_dir).exists()
+
+    monkeypatch.setattr(pipeline_module, "write_note", real_write_note)
+    pipe.submit_text(123456789, 102, "и ещё про базу")
+    pipe.drive(123456789, 102)
+    assert (cfg.vault_path / cfg.concepts_dir / "PostgreSQL.md").is_file()

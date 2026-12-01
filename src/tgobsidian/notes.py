@@ -190,8 +190,12 @@ def render_note(content: NoteContent) -> str:
         head.append(f"tags: {_yaml_list(content.tags)}")
     head.append("---")
 
-    parts: list[str] = ["\n".join(head), "", f"# {_one_line(content.title)}", ""]
-    if content.body:
+    heading = _one_line(content.title)
+    parts: list[str] = ["\n".join(head), "", f"# {heading}", ""]
+    # У короткого сообщения заголовок равен всему тексту, и повторять его под
+    # самим собой незачем: ничего не теряется, а заметка перестаёт выглядеть
+    # так, будто её собрали небрежно.
+    if content.body and _one_line(content.body) != heading:
         parts.append(content.body)
         parts.append("")
     if content.audio_file:

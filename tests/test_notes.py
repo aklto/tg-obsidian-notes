@@ -86,7 +86,7 @@ def test_render_note_puts_metadata_in_frontmatter():
 
 
 def test_render_note_preserves_body_verbatim():
-    body = "Строка один\n\n  с отступом и  двойными  пробелами\nи #хештегом"  # noqa: RUF001
+    body = "Строка один\n\n  с отступом и  двойными  пробелами\nи #хештегом"
     text = render_note(
         NoteContent(title="t", body=body, created=DT, tg_chat_id=1, tg_message_id=1, lang="ru")
     )
@@ -268,3 +268,49 @@ def test_render_note_keeps_ordinary_values_unquoted():
     head = _note(asr="gpt-transcribe", aliases=("Иван", "деплой на сервере")).split("\n---\n")[0]
     assert "asr: gpt-transcribe" in head
     assert "aliases: [Иван, деплой на сервере]" in head
+
+
+def test_body_identical_to_title_is_not_repeated() -> None:
+    """У короткого сообщения заголовок равен тексту, и писать его дважды незачем."""
+    text = render_note(
+        NoteContent(
+            title="цветы лучше лампочек",
+            body="цветы лучше лампочек",
+            created=datetime(2026, 12, 1, 12, 5),
+            tg_chat_id=1,
+            tg_message_id=2,
+            lang="ru",
+        )
+    )
+    assert text.count("цветы лучше лампочек") == 1, text
+
+
+def test_body_that_differs_from_title_is_kept() -> None:
+    text = render_note(
+        NoteContent(
+            title="цветы лучше лампочек",
+            body="цветы лучше лампочек, потому что их не надо вкручивать",
+            created=datetime(2026, 12, 1, 12, 5),
+            tg_chat_id=1,
+            tg_message_id=2,
+            lang="ru",
+        )
+    )
+    assert "потому что их не надо вкручивать" in text
+    assert text.count("цветы лучше лампочек") == 2
+
+
+def test_body_equal_to_title_still_leaves_the_audio_notice() -> None:
+    text = render_note(
+        NoteContent(
+            title="привет",
+            body="привет",
+            created=datetime(2026, 12, 1, 12, 5),
+            tg_chat_id=1,
+            tg_message_id=2,
+            lang="ru",
+            audio_file="voice_1_2.ogg",
+        )
+    )
+    assert "voice_1_2.ogg" in text
+    assert text.count("привет") == 1

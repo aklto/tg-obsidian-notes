@@ -1,0 +1,35 @@
+# Вариант для `systemctl --user`: ставится без sudo и переживает выход из сессии,
+# если для пользователя включён linger (`loginctl show-user <имя> -p Linger`).
+# Системный вариант в tg-obsidian.service.template остаётся основным — он не зависит
+# от пользовательского менеджера и умеет MemoryMax без делегирования cgroup.
+# Держать оба запущенными нельзя: два потребителя getUpdates конфликтуют, и Telegram
+# отдаёт обновления то одному, то другому. Порядок перехода — в docs/deploy.md.
+[Unit]
+Description=Telegram to Obsidian bot
+# network-online.target в пользовательском менеджере нет. Готовность сети здесь
+# обеспечивают перезапуски: бот и так рассчитан на мигнувшую сеть, а Telegram
+# хранит недоставленные обновления сутки.
+StartLimitIntervalSec=300
+StartLimitBurst=20
+
+[Service]
+Type=simple
+WorkingDirectory=__APP_DIR__
+Environment=PYTHONPATH=__APP_DIR__/src
+Environment=PYTHONUNBUFFERED=1
+# Зона владельца, а не зона машины: из локального времени берутся имя файла заметки
+# и поле created, так что чужая зона дала бы заметке чужую дату.
+Environment=TZ=__TZ__
+# /tmp на Debian 13 — tmpfs, то есть оперативная память. Промежуточный звук длинного
+# голосового способен её выесть, поэтому временные файлы уходят на диск.
+Environment=TMPDIR=__APP_DIR__/tmp
+EnvironmentFile=__APP_DIR__/.env
+ExecStartPre=/bin/mkdir -p __APP_DIR__/tmp
+ExecStart=__APP_DIR__/.venv/bin/python -m tgobsidian
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

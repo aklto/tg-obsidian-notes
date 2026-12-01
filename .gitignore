@@ -12,3 +12,4 @@ state.db-shm
 docs/plans/
 deploy/tg-obsidian.service
 tmp/
+deploy/tg-obsidian.user.service

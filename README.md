@@ -76,6 +76,21 @@ human title lives in `title` and in `aliases`, so search and display find the no
 either. A concept mentioned twice becomes its own note in `Concepts/`, which is how
 the graph grows hubs instead of a flat pile of entries.
 
+## Reading the notes in Obsidian
+
+Obsidian lists notes by file name, so out of the box you see
+`2026-12-01 1856 i-want-sausages-tomorrow` rather than "Sausages tomorrow".
+[Vault Companion](https://github.com/aklto/obsidian-vault-companion) is the plugin
+made for this bot: it shows the title instead, in the file explorer, on tabs and in
+the graph, adds a dashboard of recent notes and concepts, and colours the bot's notes
+in the graph.
+
+[Download it](https://github.com/aklto/obsidian-vault-companion/releases/latest/download/vault-companion.zip)
+or follow the [step-by-step installation](https://github.com/aklto/obsidian-vault-companion#install)
+([по-русски](https://github.com/aklto/obsidian-vault-companion/blob/main/README.ru.md#установка)),
+which needs no terminal. The bot does not depend on it, and the notes stay plain
+Markdown either way.
+
 ## Requirements
 
 - Python 3.13–3.15
@@ -143,6 +158,8 @@ only place to change.
   — the bot itself: pipeline, storage, git, failure handling
 - [docs/specs/2026-12-01-llm-enrichment-design.md](docs/specs/2026-12-01-llm-enrichment-design.md)
   — titles, links and concept notes from a model
+- [docs/specs/2026-12-09-beginner-install-design.md](docs/specs/2026-12-09-beginner-install-design.md)
+  — one-command installation and a setup wizard (designed, not built yet)
 
 ## License
 
